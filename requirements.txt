@@ -1,4 +1,0 @@
-flask
-opencv-python-headless<5
-numpy
-gunicorn
