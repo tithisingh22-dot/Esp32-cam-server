@@ -15,10 +15,9 @@ latest_jpeg = None
 pending_frame = None
 last_frame_time = 0.0
 
-last_human_boxes = []
-last_human_time = 0.0
 last_boxes = []
 last_boxes_time = 0.0
+last_reason = "idle"
 
 flash_on = False
 alerts_enabled = True
@@ -27,6 +26,9 @@ last_alert_time = 0.0
 
 face_cascade = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+)
+alt_face_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
 )
 profile_cascade = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_profileface.xml"
@@ -183,7 +185,8 @@ HTML_PAGE = """
         document.getElementById('flashBtn').textContent = 'Flash: ' + (s.flash ? 'ON' : 'OFF');
         document.getElementById('alertsBtn').textContent = 'Alerts: ' + (s.alerts ? 'ON' : 'OFF');
         const age = s.last_frame_age !== null ? `${s.last_frame_age}s ago` : 'no frames yet';
-        document.getElementById('status').textContent = `Last frame: ${age} (${s.bytes} B)`;
+        document.getElementById('status').textContent =
+          `Last frame: ${age} (${s.bytes} B) | Detector: ${s.reason}`;
         document.getElementById('alert').textContent = s.thief_alert ? 'THIEF ALERT' : '';
 
         const nowMs = Date.now();
@@ -217,21 +220,27 @@ HTML_PAGE = """
 </html>
 """
 
-def boxes_overlap(a, b, pad=45):
-    ax, ay, aw, ah = a
-    bx, by, bw, bh = b
-    return (
-        ax < bx + bw + pad
-        and ax + aw + pad > bx
-        and ay < by + bh + pad
-        and ay + ah + pad > by
-    )
+def find_human_cascades(eq):
+    for cascade, min_n, min_sz, label in (
+        (alt_face_cascade, 2, (18, 18), "face"),
+        (face_cascade, 2, (18, 18), "face"),
+        (profile_cascade, 2, (18, 18), "profile"),
+        (upper_cascade, 2, (28, 28), "upper-body"),
+    ):
+        if cascade.empty():
+            continue
+        hits = cascade.detectMultiScale(
+            eq, scaleFactor=1.08, minNeighbors=min_n, minSize=min_sz
+        )
+        if len(hits) > 0:
+            return [(int(x), int(y), int(w), int(h)) for (x, y, w, h) in hits], label
+    return [], ""
 
 def detector_worker():
-    global pending_frame, last_human_boxes, last_human_time
-    global last_boxes, last_boxes_time, thief_alert, last_alert_time
+    global pending_frame, last_boxes, last_boxes_time
+    global thief_alert, last_alert_time, last_reason
 
-    prev_gray = None
+    prev_blurred = None
     while True:
         work_event.wait()
         work_event.clear()
@@ -245,7 +254,9 @@ def detector_worker():
         with state_lock:
             run_alerts = alerts_enabled
         if not run_alerts:
-            prev_gray = None
+            prev_blurred = None
+            with state_lock:
+                last_reason = "off"
             continue
 
         arr = np.frombuffer(raw, dtype=np.uint8)
@@ -255,73 +266,48 @@ def detector_worker():
 
         h_img, w_img = gray.shape[:2]
         eq = cv2.equalizeHist(gray)
-        human_boxes = []
+        boxes, reason = find_human_cascades(eq)
 
-        if not face_cascade.empty():
-            faces = face_cascade.detectMultiScale(
-                eq, scaleFactor=1.08, minNeighbors=3, minSize=(20, 20)
-            )
-            for (x, y, w, h) in faces:
-                human_boxes.append((int(x), int(y), int(w), int(h)))
+        blurred = cv2.GaussianBlur(gray, (13, 13), 0)
+        if not boxes and prev_blurred is not None and prev_blurred.shape == blurred.shape:
+            diff = cv2.absdiff(prev_blurred, blurred)
+            _, thresh = cv2.threshold(diff, 20, 255, cv2.THRESH_BINARY)
+            changed_ratio = float(np.count_nonzero(thresh)) / float(h_img * w_img)
 
-        if not human_boxes and not profile_cascade.empty():
-            profiles = profile_cascade.detectMultiScale(
-                eq, scaleFactor=1.08, minNeighbors=3, minSize=(20, 20)
-            )
-            for (x, y, w, h) in profiles:
-                human_boxes.append((int(x), int(y), int(w), int(h)))
-
-        if not human_boxes and not profile_cascade.empty():
-            flipped = cv2.flip(eq, 1)
-            mirrored = profile_cascade.detectMultiScale(
-                flipped, scaleFactor=1.08, minNeighbors=3, minSize=(20, 20)
-            )
-            for (x, y, w, h) in mirrored:
-                human_boxes.append((int(w_img - x - w), int(y), int(w), int(h)))
-
-        if not human_boxes and not upper_cascade.empty():
-            uppers = upper_cascade.detectMultiScale(
-                eq, scaleFactor=1.08, minNeighbors=3, minSize=(30, 30)
-            )
-            for (x, y, w, h) in uppers:
-                human_boxes.append((int(x), int(y), int(w), int(h)))
-
-        now = time.time()
-        if human_boxes:
-            last_human_boxes = human_boxes
-            last_human_time = now
-
-        blurred = cv2.GaussianBlur(gray, (11, 11), 0)
-        motion_boxes = []
-        if prev_gray is not None and prev_gray.shape == blurred.shape:
-            diff = cv2.absdiff(prev_gray, blurred)
-            _, thresh = cv2.threshold(diff, 22, 255, cv2.THRESH_BINARY)
-            thresh = cv2.dilate(thresh, None, iterations=2)
-            contours, _ = cv2.findContours(
-                thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-            )
-            min_area = max(300, int(h_img * w_img * 0.012))
-            for c in contours:
-                if cv2.contourArea(c) >= min_area:
+            # Ignore global flash/exposure jumps affecting > 65% of the frame
+            if 0.015 <= changed_ratio <= 0.65:
+                thresh = cv2.dilate(thresh, None, iterations=2)
+                contours, _ = cv2.findContours(
+                    thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                frame_area = float(h_img * w_img)
+                human_motion = []
+                for c in contours:
+                    area = cv2.contourArea(c)
+                    if area < frame_area * 0.025:
+                        continue
                     x, y, w, h = cv2.boundingRect(c)
-                    motion_boxes.append((int(x), int(y), int(w), int(h)))
-        prev_gray = blurred
+                    aspect = float(h) / float(max(1, w))
+                    # Keep body/torso/head-sized blobs (filters thin lines and tiny noise)
+                    if 0.45 <= aspect <= 3.5:
+                        human_motion.append((int(x), int(y), int(w), int(h)))
+                if human_motion:
+                    boxes = human_motion
+                    reason = "human-motion"
 
-        active_boxes = list(human_boxes)
-        if (now - last_human_time) <= 4.0 and last_human_boxes:
-            for mbox in motion_boxes:
-                if any(boxes_overlap(mbox, hbox, pad=45) for hbox in last_human_boxes):
-                    active_boxes.append(mbox)
-                    last_human_time = now
+        prev_blurred = blurred
+        now = time.time()
 
         with state_lock:
-            if active_boxes:
-                last_boxes = active_boxes
+            if boxes:
+                last_boxes = boxes
                 last_boxes_time = now
                 thief_alert = True
                 last_alert_time = now
+                last_reason = reason
             elif now - last_alert_time > 5.0:
                 thief_alert = False
+                last_reason = "watching"
 
 threading.Thread(target=detector_worker, daemon=True).start()
 
@@ -390,7 +376,7 @@ def latest_jpg():
 
 @app.route("/state", methods=["GET", "POST"])
 def state():
-    global flash_on, alerts_enabled, thief_alert, last_boxes, last_human_boxes, last_human_time
+    global flash_on, alerts_enabled, thief_alert, last_boxes, last_reason
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
         with state_lock:
@@ -401,8 +387,7 @@ def state():
                 if not alerts_enabled:
                     thief_alert = False
                     last_boxes = []
-                    last_human_boxes = []
-                    last_human_time = 0.0
+                    last_reason = "off"
     with frame_lock:
         size = len(latest_jpeg) if latest_jpeg is not None else 0
         age = round(time.time() - last_frame_time, 1) if last_frame_time > 0 else None
@@ -414,5 +399,6 @@ def state():
                 "thief_alert": thief_alert,
                 "last_frame_age": age,
                 "bytes": size,
+                "reason": last_reason,
             }
         )
