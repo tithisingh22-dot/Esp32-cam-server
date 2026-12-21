@@ -71,8 +71,8 @@ HTML_PAGE = """
   <script>
     const img = document.getElementById('cam');
     let busy = false;
-    let wasAlert = false;
-    let audioCtx = null;
+    let soundEnabled = false;
+    let lastBeepAt = 0;
     let swReg = null;
 
     if ('serviceWorker' in navigator) {
@@ -81,25 +81,53 @@ HTML_PAGE = """
       }).catch(() => {});
     }
 
+    function buildBeepWavUrl() {
+      const sampleRate = 8000;
+      const durationSec = 0.7;
+      const numSamples = Math.floor(sampleRate * durationSec);
+      const buffer = new ArrayBuffer(44 + numSamples);
+      const view = new DataView(buffer);
+
+      const writeStr = (offset, str) => {
+        for (let i = 0; i < str.length; i++) {
+          view.setUint8(offset + i, str.charCodeAt(i));
+        }
+      };
+
+      writeStr(0, 'RIFF');
+      view.setUint32(4, 36 + numSamples, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate, true);
+      view.setUint16(32, 1, true);
+      view.setUint16(34, 8, true);
+      writeStr(36, 'data');
+      view.setUint32(40, numSamples, true);
+
+      for (let i = 0; i < numSamples; i++) {
+        const t = i / sampleRate;
+        const inBeep = (t < 0.14) || (t >= 0.22 && t < 0.36) || (t >= 0.44 && t < 0.58);
+        const sample = inBeep ? (Math.sin(2 * Math.PI * 950 * t) > 0 ? 220 : 35) : 128;
+        view.setUint8(44 + i, sample);
+      }
+
+      return URL.createObjectURL(new Blob([buffer], { type: 'audio/wav' }));
+    }
+
+    const alarmAudio = new Audio(buildBeepWavUrl());
+    alarmAudio.preload = 'auto';
+    alarmAudio.volume = 1.0;
+
     function playBeep() {
       try {
-        if (!audioCtx) {
-          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        }
-        if (audioCtx.state === 'suspended') {
-          audioCtx.resume();
-        }
-        for (let i = 0; i < 3; i++) {
-          const osc = audioCtx.createOscillator();
-          const gain = audioCtx.createGain();
-          osc.type = 'square';
-          osc.frequency.value = 950;
-          gain.gain.value = 0.25;
-          osc.connect(gain);
-          gain.connect(audioCtx.destination);
-          const start = audioCtx.currentTime + i * 0.22;
-          osc.start(start);
-          osc.stop(start + 0.14);
+        alarmAudio.currentTime = 0;
+        const p = alarmAudio.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => {});
         }
       } catch (e) {}
     }
@@ -118,11 +146,14 @@ HTML_PAGE = """
     }
 
     async function enableNotifyAndBeep() {
+      soundEnabled = true;
+      lastBeepAt = 0;
       playBeep();
+      document.getElementById('notifyBtn').textContent = 'Beep: ON';
       if ('Notification' in window) {
         const perm = await Notification.requestPermission();
         document.getElementById('notifyBtn').textContent =
-          perm === 'granted' ? 'Beep + Notify: ON' : 'Notify Blocked';
+          perm === 'granted' ? 'Beep + Notify: ON' : 'Beep: ON (Notify Blocked)';
       }
     }
 
@@ -150,11 +181,12 @@ HTML_PAGE = """
         document.getElementById('status').textContent = `Last frame: ${age} (${s.bytes} B)`;
         document.getElementById('alert').textContent = s.thief_alert ? 'THIEF ALERT' : '';
 
-        if (s.thief_alert && !wasAlert) {
+        const nowMs = Date.now();
+        if (soundEnabled && s.thief_alert && (nowMs - lastBeepAt >= 3000)) {
+          lastBeepAt = nowMs;
           playBeep();
           showPhoneNotification();
         }
-        wasAlert = Boolean(s.thief_alert);
       } catch (e) {}
     }
 
