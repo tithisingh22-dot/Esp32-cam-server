@@ -25,6 +25,20 @@ if hasattr(cv2, "HOGDescriptor_getDefaultPeopleDetector"):
 elif hasattr(hog, "getDefaultPeopleDetector"):
     hog.setSVMDetector(hog.getDefaultPeopleDetector())
 
+SW_JS = """
+self.addEventListener('notificationclick', function(event) {
+  event.notification.close();
+  event.waitUntil(
+    clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function(list) {
+      for (const c of list) {
+        if ('focus' in c) return c.focus();
+      }
+      if (clients.openWindow) return clients.openWindow('/');
+    })
+  );
+});
+"""
+
 HTML_PAGE = """
 <!doctype html>
 <html>
@@ -35,7 +49,8 @@ HTML_PAGE = """
     body { font-family: sans-serif; background: #111; color: #eee; text-align: center; margin: 0; padding: 16px; }
     img { width: 100%; max-width: 480px; min-height: 240px; border: 2px solid #444; border-radius: 8px; background: #000; object-fit: contain; }
     .alert { color: #ff4d4d; font-weight: bold; font-size: 1.2rem; margin: 8px 0; min-height: 1.4rem; }
-    button { padding: 12px 18px; margin: 6px; font-size: 1rem; font-weight: 600; color: #fff; background: #18a34a; border: none; border-radius: 8px; cursor: pointer; }
+    button { padding: 12px 16px; margin: 6px; font-size: 0.95rem; font-weight: 600; color: #fff; background: #18a34a; border: none; border-radius: 8px; cursor: pointer; }
+    #notifyBtn { background: #2563eb; }
   </style>
 </head>
 <body>
@@ -45,11 +60,66 @@ HTML_PAGE = """
   <div>
     <button id="flashBtn" onclick="toggle('flash')">Flash: OFF</button>
     <button id="alertsBtn" onclick="toggle('alerts')">Alerts: ON</button>
+    <button id="notifyBtn" onclick="enableNotifyAndBeep()">Enable Beep + Notify</button>
   </div>
   <p id="status">Checking camera...</p>
   <script>
     const img = document.getElementById('cam');
     let busy = false;
+    let wasAlert = false;
+    let audioCtx = null;
+    let swReg = null;
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').then((reg) => {
+        swReg = reg;
+      }).catch(() => {});
+    }
+
+    function playBeep() {
+      try {
+        if (!audioCtx) {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume();
+        }
+        for (let i = 0; i < 3; i++) {
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = 'square';
+          osc.frequency.value = 950;
+          gain.gain.value = 0.25;
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          const start = audioCtx.currentTime + i * 0.22;
+          osc.start(start);
+          osc.stop(start + 0.14);
+        }
+      } catch (e) {}
+    }
+
+    async function showPhoneNotification() {
+      try {
+        if (!('Notification' in window) || Notification.permission !== 'granted') return;
+        const reg = swReg || (await navigator.serviceWorker.ready);
+        await reg.showNotification('THIEF ALERT', {
+          body: 'Person detected on ESP32-CAM',
+          tag: 'esp32-thief',
+          renotify: true,
+          vibrate: [250, 100, 250]
+        });
+      } catch (e) {}
+    }
+
+    async function enableNotifyAndBeep() {
+      playBeep();
+      if ('Notification' in window) {
+        const perm = await Notification.requestPermission();
+        document.getElementById('notifyBtn').textContent =
+          perm === 'granted' ? 'Beep + Notify: ON' : 'Notify Blocked';
+      }
+    }
 
     function pullFrame() {
       if (busy) return;
@@ -74,6 +144,12 @@ HTML_PAGE = """
         const age = s.last_frame_age !== null ? `${s.last_frame_age}s ago` : 'no frames yet';
         document.getElementById('status').textContent = `Last frame: ${age} (${s.bytes} B)`;
         document.getElementById('alert').textContent = s.thief_alert ? 'THIEF ALERT' : '';
+
+        if (s.thief_alert && !wasAlert) {
+          playBeep();
+          showPhoneNotification();
+        }
+        wasAlert = Boolean(s.thief_alert);
       } catch (e) {}
     }
 
@@ -98,6 +174,10 @@ HTML_PAGE = """
 </body>
 </html>
 """
+
+@app.route("/sw.js")
+def service_worker():
+    return Response(SW_JS, mimetype="application/javascript")
 
 @app.route("/")
 def index():
