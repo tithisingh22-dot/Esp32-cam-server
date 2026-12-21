@@ -217,7 +217,7 @@ HTML_PAGE = """
 </html>
 """
 
-def boxes_overlap(a, b, pad=28):
+def boxes_overlap(a, b, pad=45):
     ax, ay, aw, ah = a
     bx, by, bw, bh = b
     return (
@@ -231,7 +231,7 @@ def detector_worker():
     global pending_frame, last_human_boxes, last_human_time
     global last_boxes, last_boxes_time, thief_alert, last_alert_time
 
-    prev_small = None
+    prev_gray = None
     while True:
         work_event.wait()
         work_event.clear()
@@ -245,78 +245,72 @@ def detector_worker():
         with state_lock:
             run_alerts = alerts_enabled
         if not run_alerts:
+            prev_gray = None
             continue
 
         arr = np.frombuffer(raw, dtype=np.uint8)
-        frame = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
-        if frame is None:
+        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+        if gray is None:
             continue
 
-        h_orig, w_orig = frame.shape[:2]
-        scale = 1.0
-        if w_orig > 240:
-            scale = 240.0 / float(w_orig)
-            small = cv2.resize(frame, (240, max(1, int(h_orig * scale))))
-        else:
-            small = frame
-
-        inv = 1.0 / scale
+        h_img, w_img = gray.shape[:2]
+        eq = cv2.equalizeHist(gray)
         human_boxes = []
 
         if not face_cascade.empty():
             faces = face_cascade.detectMultiScale(
-                small, scaleFactor=1.15, minNeighbors=5, minSize=(22, 22)
+                eq, scaleFactor=1.08, minNeighbors=3, minSize=(20, 20)
             )
             for (x, y, w, h) in faces:
-                human_boxes.append(
-                    (int(x * inv), int(y * inv), int(w * inv), int(h * inv))
-                )
+                human_boxes.append((int(x), int(y), int(w), int(h)))
 
         if not human_boxes and not profile_cascade.empty():
             profiles = profile_cascade.detectMultiScale(
-                small, scaleFactor=1.15, minNeighbors=5, minSize=(22, 22)
+                eq, scaleFactor=1.08, minNeighbors=3, minSize=(20, 20)
             )
             for (x, y, w, h) in profiles:
-                human_boxes.append(
-                    (int(x * inv), int(y * inv), int(w * inv), int(h * inv))
-                )
+                human_boxes.append((int(x), int(y), int(w), int(h)))
+
+        if not human_boxes and not profile_cascade.empty():
+            flipped = cv2.flip(eq, 1)
+            mirrored = profile_cascade.detectMultiScale(
+                flipped, scaleFactor=1.08, minNeighbors=3, minSize=(20, 20)
+            )
+            for (x, y, w, h) in mirrored:
+                human_boxes.append((int(w_img - x - w), int(y), int(w), int(h)))
 
         if not human_boxes and not upper_cascade.empty():
             uppers = upper_cascade.detectMultiScale(
-                small, scaleFactor=1.15, minNeighbors=4, minSize=(32, 32)
+                eq, scaleFactor=1.08, minNeighbors=3, minSize=(30, 30)
             )
             for (x, y, w, h) in uppers:
-                human_boxes.append(
-                    (int(x * inv), int(y * inv), int(w * inv), int(h * inv))
-                )
+                human_boxes.append((int(x), int(y), int(w), int(h)))
 
         now = time.time()
         if human_boxes:
             last_human_boxes = human_boxes
             last_human_time = now
 
-        blurred = cv2.GaussianBlur(small, (11, 11), 0)
+        blurred = cv2.GaussianBlur(gray, (11, 11), 0)
         motion_boxes = []
-        if prev_small is not None and prev_small.shape == blurred.shape:
-            diff = cv2.absdiff(prev_small, blurred)
-            _, thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
+        if prev_gray is not None and prev_gray.shape == blurred.shape:
+            diff = cv2.absdiff(prev_gray, blurred)
+            _, thresh = cv2.threshold(diff, 22, 255, cv2.THRESH_BINARY)
             thresh = cv2.dilate(thresh, None, iterations=2)
             contours, _ = cv2.findContours(
                 thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
-            min_area = max(250, int(small.shape[0] * small.shape[1] * 0.015))
+            min_area = max(300, int(h_img * w_img * 0.012))
             for c in contours:
                 if cv2.contourArea(c) >= min_area:
                     x, y, w, h = cv2.boundingRect(c)
-                    motion_boxes.append(
-                        (int(x * inv), int(y * inv), int(w * inv), int(h * inv))
-                    )
-        prev_small = blurred
+                    motion_boxes.append((int(x), int(y), int(w), int(h)))
+        prev_gray = blurred
 
         active_boxes = list(human_boxes)
-        if (now - last_human_time) <= 3.0 and last_human_boxes:
+        if (now - last_human_time) <= 4.0 and last_human_boxes:
             for mbox in motion_boxes:
-                if any(boxes_overlap(mbox, hbox) for hbox in last_human_boxes):
+                if any(boxes_overlap(mbox, hbox, pad=45) for hbox in last_human_boxes):
                     active_boxes.append(mbox)
                     last_human_time = now
 
