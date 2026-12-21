@@ -15,7 +15,7 @@ latest_jpeg = None
 last_frame_time = 0.0
 last_hog_time = 0.0
 flash_on = False
-alerts_enabled = False
+alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
 
@@ -44,7 +44,7 @@ HTML_PAGE = """
   <img id="cam" alt="Live camera">
   <div>
     <button id="flashBtn" onclick="toggle('flash')">Flash: OFF</button>
-    <button id="alertsBtn" onclick="toggle('alerts')">Alerts: OFF</button>
+    <button id="alertsBtn" onclick="toggle('alerts')">Alerts: ON</button>
   </div>
   <p id="status">Checking camera...</p>
   <script>
@@ -90,8 +90,8 @@ HTML_PAGE = """
       refresh();
     }
 
-    setInterval(pullFrame, 300);
-    setInterval(refresh, 700);
+    setInterval(pullFrame, 120);
+    setInterval(refresh, 500);
     pullFrame();
     refresh();
   </script>
@@ -122,7 +122,7 @@ def upload():
 
     now = time.time()
     detected = False
-    if run_alerts and (now - last_hog_time >= 1.5) and detect_lock.acquire(blocking=False):
+    if run_alerts and (now - last_hog_time >= 0.8) and detect_lock.acquire(blocking=False):
         last_hog_time = now
         try:
             rects, _ = hog.detectMultiScale(
@@ -143,7 +143,7 @@ def upload():
         finally:
             detect_lock.release()
 
-    ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+    ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
     if not ok:
         return "0", 500
 
