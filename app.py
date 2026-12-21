@@ -13,17 +13,22 @@ detect_lock = threading.Lock()
 
 latest_jpeg = None
 last_frame_time = 0.0
-last_hog_time = 0.0
+last_detect_time = 0.0
+prev_gray = None
+last_boxes = []
+last_boxes_time = 0.0
+
 flash_on = False
 alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
 
-hog = cv2.HOGDescriptor()
-if hasattr(cv2, "HOGDescriptor_getDefaultPeopleDetector"):
-    hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-elif hasattr(hog, "getDefaultPeopleDetector"):
-    hog.setSVMDetector(hog.getDefaultPeopleDetector())
+face_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+)
+upper_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_upperbody.xml"
+)
 
 SW_JS = """
 self.addEventListener('notificationclick', function(event) {
@@ -104,7 +109,7 @@ HTML_PAGE = """
         if (!('Notification' in window) || Notification.permission !== 'granted') return;
         const reg = swReg || (await navigator.serviceWorker.ready);
         await reg.showNotification('THIEF ALERT', {
-          body: 'Person detected on ESP32-CAM',
+          body: 'Movement or person detected on ESP32-CAM',
           tag: 'esp32-thief',
           renotify: true,
           vibrate: [250, 100, 250]
@@ -185,7 +190,8 @@ def index():
 
 @app.route("/upload", methods=["POST"])
 def upload():
-    global latest_jpeg, last_frame_time, last_hog_time, thief_alert, last_alert_time
+    global latest_jpeg, last_frame_time, last_detect_time
+    global prev_gray, last_boxes, last_boxes_time, thief_alert, last_alert_time
 
     raw = request.get_data()
     if not raw:
@@ -202,26 +208,61 @@ def upload():
 
     now = time.time()
     detected = False
-    if run_alerts and (now - last_hog_time >= 0.8) and detect_lock.acquire(blocking=False):
-        last_hog_time = now
+
+    if run_alerts and (now - last_detect_time >= 0.25) and detect_lock.acquire(blocking=False):
+        last_detect_time = now
         try:
-            rects, _ = hog.detectMultiScale(
-                frame, winStride=(8, 8), padding=(8, 8), scale=1.05
-            )
-            for (x, y, w, h) in rects:
-                detected = True
-                cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 0, 255), 2)
-                cv2.putText(
-                    frame,
-                    "THIEF ALERT",
-                    (x, max(20, y - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (0, 0, 255),
-                    2,
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            blurred = cv2.GaussianBlur(gray, (15, 15), 0)
+            boxes = []
+
+            if not face_cascade.empty():
+                faces = face_cascade.detectMultiScale(
+                    gray, scaleFactor=1.1, minNeighbors=4, minSize=(28, 28)
                 )
+                for (x, y, w, h) in faces:
+                    boxes.append((int(x), int(y), int(w), int(h)))
+
+            if not upper_cascade.empty():
+                uppers = upper_cascade.detectMultiScale(
+                    gray, scaleFactor=1.1, minNeighbors=3, minSize=(40, 40)
+                )
+                for (x, y, w, h) in uppers:
+                    boxes.append((int(x), int(y), int(w), int(h)))
+
+            if prev_gray is not None and prev_gray.shape == blurred.shape:
+                diff = cv2.absdiff(prev_gray, blurred)
+                _, thresh = cv2.threshold(diff, 22, 255, cv2.THRESH_BINARY)
+                thresh = cv2.dilate(thresh, None, iterations=2)
+                contours, _ = cv2.findContours(
+                    thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                min_area = max(350, int(frame.shape[0] * frame.shape[1] * 0.012))
+                for c in contours:
+                    if cv2.contourArea(c) >= min_area:
+                        x, y, w, h = cv2.boundingRect(c)
+                        boxes.append((int(x), int(y), int(w), int(h)))
+
+            prev_gray = blurred
+            if boxes:
+                detected = True
+                last_boxes = boxes
+                last_boxes_time = now
         finally:
             detect_lock.release()
+
+    if run_alerts and (now - last_boxes_time <= 1.2):
+        for (x, y, w, h) in last_boxes:
+            cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 0, 255), 2)
+            cv2.putText(
+                frame,
+                "THIEF ALERT",
+                (x, max(20, y - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.55,
+                (0, 0, 255),
+                2,
+            )
 
     ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
     if not ok:
@@ -254,7 +295,7 @@ def latest_jpg():
 
 @app.route("/state", methods=["GET", "POST"])
 def state():
-    global flash_on, alerts_enabled, thief_alert
+    global flash_on, alerts_enabled, thief_alert, last_boxes
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
         with state_lock:
@@ -264,6 +305,7 @@ def state():
                 alerts_enabled = bool(data["alerts"])
                 if not alerts_enabled:
                     thief_alert = False
+                    last_boxes = []
     with frame_lock:
         size = len(latest_jpeg) if latest_jpeg is not None else 0
         age = round(time.time() - last_frame_time, 1) if last_frame_time > 0 else None
