@@ -1,7 +1,12 @@
+import os
 import time
 import threading
+import urllib.request
 import cv2
 import numpy as np
+import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
 from flask import Flask, Response, jsonify, render_template_string, request
 
 app = Flask(__name__)
@@ -17,22 +22,50 @@ last_frame_time = 0.0
 
 last_boxes = []
 last_boxes_time = 0.0
-last_reason = "idle"
+last_reason = "loading-models"
 
 flash_on = False
 alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
 
-hog = cv2.HOGDescriptor()
-hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+FACE_MODEL_PATH = "/tmp/blaze_face_short_range.tflite"
+PERSON_MODEL_PATH = "/tmp/efficientdet_lite0.tflite"
 
-face_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+FACE_MODEL_URL = (
+    "https://googleapis.com"
+    "face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
 )
-upper_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_upperbody.xml"
+PERSON_MODEL_URL = (
+    "https://googleapis.com"
+    "object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite"
 )
+
+
+def ensure_model(path, url):
+    if not os.path.exists(path) or os.path.getsize(path) < 10000:
+        urllib.request.urlretrieve(url, path)
+
+
+def init_detectors():
+    ensure_model(FACE_MODEL_PATH, FACE_MODEL_URL)
+    ensure_model(PERSON_MODEL_PATH, PERSON_MODEL_URL)
+
+    face_opts = vision.FaceDetectorOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=FACE_MODEL_PATH),
+        min_detection_confidence=0.45,
+    )
+    person_opts = vision.ObjectDetectorOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=PERSON_MODEL_PATH),
+        score_threshold=0.40,
+        category_allowlist=["person"],
+        max_results=5,
+    )
+    return (
+        vision.FaceDetector.create_from_options(face_opts),
+        vision.ObjectDetector.create_from_options(person_opts),
+    )
+
 
 SW_JS = """
 self.addEventListener('notificationclick', function(event) {
@@ -218,44 +251,19 @@ HTML_PAGE = """
 """
 
 
-def detect_person_shape(gray):
-    h, w = gray.shape[:2]
-    scale = 180.0 / float(w)
-    small = cv2.resize(gray, (180, max(90, int(h * scale))))
-    eq = cv2.equalizeHist(small)
-
-    # 1. Fast close-up face / upper-body check (~3-4ms)
-    for cascade, min_sz in ((face_cascade, (16, 16)), (upper_cascade, (28, 28))):
-        if not cascade.empty():
-            hits = cascade.detectMultiScale(eq, scaleFactor=1.12, minNeighbors=2, minSize=min_sz)
-            if len(hits) > 0:
-                return [
-                    (int(x / scale), int(y / scale), int(bw / scale), int(bh / scale))
-                    for (x, y, bw, bh) in hits
-                ]
-
-    # 2. Full-body HOG check (~6ms at 180px width)
-    rects, weights = hog.detectMultiScale(
-        small,
-        winStride=(16, 16),
-        padding=(8, 8),
-        scale=1.08,
-    )
-    boxes = []
-    for (x, y, bw, bh), weight in zip(rects, weights):
-        if float(weight) >= 0.30:
-            boxes.append((
-                int(x / scale),
-                int(y / scale),
-                int(bw / scale),
-                int(bh / scale),
-            ))
-    return boxes
-
-
 def detector_worker():
     global pending_frame, last_boxes, last_boxes_time
     global thief_alert, last_alert_time, last_reason
+
+    face_detector = None
+    person_detector = None
+    try:
+        face_detector, person_detector = init_detectors()
+        with state_lock:
+            last_reason = "watching"
+    except Exception as exc:
+        with state_lock:
+            last_reason = f"model-err:{type(exc).__name__}"
 
     bg_model = None
     frame_count = 0
@@ -279,57 +287,79 @@ def detector_worker():
             continue
 
         arr = np.frombuffer(raw, dtype=np.uint8)
-        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
-        if gray is None:
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None:
             continue
 
         frame_count += 1
-        h_img, w_img = gray.shape[:2]
+        h_img, w_img = bgr.shape[:2]
+        boxes = []
+        reason = ""
+
+        # 1. Fast AI Human Face + Body Check (alternating frames to keep CPU load tiny)
+        if face_detector is not None and person_detector is not None:
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+            if frame_count % 2 == 1:
+                face_res = face_detector.detect(mp_image)
+                for det in face_res.detections:
+                    bb = det.bounding_box
+                    boxes.append((
+                        max(0, int(bb.origin_x)),
+                        max(0, int(bb.origin_y)),
+                        min(w_img, int(bb.width)),
+                        min(h_img, int(bb.height)),
+                    ))
+                if boxes:
+                    reason = "face"
+
+            if not boxes and (frame_count % 3 == 0):
+                person_res = person_detector.detect(mp_image)
+                for det in person_res.detections:
+                    bb = det.bounding_box
+                    boxes.append((
+                        max(0, int(bb.origin_x)),
+                        max(0, int(bb.origin_y)),
+                        min(w_img, int(bb.width)),
+                        min(h_img, int(bb.height)),
+                    ))
+                if boxes:
+                    reason = "human-body"
+
+        # 2. Fast Human Movement Check (< 2ms on every frame)
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         blurred = cv2.GaussianBlur(gray, (13, 13), 0)
+        changed_ratio = 0.0
 
         if bg_model is None or bg_model.shape != blurred.shape:
             bg_model = blurred.astype("float32")
-            continue
+        else:
+            bg_uint8 = cv2.convertScaleAbs(bg_model)
+            diff = cv2.absdiff(blurred, bg_uint8)
+            _, thresh = cv2.threshold(diff, 15, 255, cv2.THRESH_BINARY)
+            changed_ratio = float(np.count_nonzero(thresh)) / float(h_img * w_img)
+            brightness_jump = abs(float(np.mean(blurred)) - float(np.mean(bg_uint8)))
 
-        bg_uint8 = cv2.convertScaleAbs(bg_model)
-        diff = cv2.absdiff(blurred, bg_uint8)
-        _, thresh = cv2.threshold(diff, 16, 255, cv2.THRESH_BINARY)
-        changed_ratio = float(np.count_nonzero(thresh)) / float(h_img * w_img)
-        brightness_jump = abs(float(np.mean(blurred)) - float(np.mean(bg_uint8)))
+            if changed_ratio > 0.92 and brightness_jump > 35.0:
+                bg_model = blurred.astype("float32")
+            else:
+                if not boxes and 0.006 <= changed_ratio <= 0.92:
+                    thresh = cv2.dilate(thresh, None, iterations=3)
+                    contours, _ = cv2.findContours(
+                        thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                    )
+                    frame_area = float(h_img * w_img)
+                    for c in contours:
+                        if cv2.contourArea(c) < frame_area * 0.008:
+                            continue
+                        x, y, w, h = cv2.boundingRect(c)
+                        boxes.append((int(x), int(y), int(w), int(h)))
+                    if boxes:
+                        reason = "movement"
 
-        # Only reset background when flash/room light flips (>92% pixels & big brightness shift)
-        if changed_ratio > 0.92 and brightness_jump > 35.0:
-            bg_model = blurred.astype("float32")
-            continue
-
-        boxes = []
-        reason = "watching"
-
-        # 1. Detect movement & close-up body blocking the camera (1% to 92% of screen)
-        if 0.008 <= changed_ratio <= 0.92:
-            thresh = cv2.dilate(thresh, None, iterations=3)
-            contours, _ = cv2.findContours(
-                thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-            )
-            frame_area = float(h_img * w_img)
-            for c in contours:
-                if cv2.contourArea(c) < frame_area * 0.01:
-                    continue
-                x, y, w, h = cv2.boundingRect(c)
-                boxes.append((int(x), int(y), int(w), int(h)))
-            if boxes:
-                reason = "human-motion"
-
-        # 2. Every 4th frame, check face/upper-body/HOG so even a motionless person stays detected
-        if not boxes and (frame_count % 4 == 0):
-            shape_boxes = detect_person_shape(gray)
-            if shape_boxes:
-                boxes = shape_boxes
-                reason = "human"
-
-        # Only update background when scene is quiet (prevents absorbing a standing person)
-        if not boxes and changed_ratio < 0.015:
-            cv2.accumulateWeighted(blurred, bg_model, 0.06)
+                if not boxes and changed_ratio < 0.015:
+                    cv2.accumulateWeighted(blurred, bg_model, 0.05)
 
         now = time.time()
         with state_lock:
@@ -341,7 +371,7 @@ def detector_worker():
                 last_reason = reason
             elif now - last_alert_time > 4.0:
                 thief_alert = False
-                last_reason = "watching"
+                last_reason = f"watching(m={changed_ratio*100:.1f}%)"
 
 
 threading.Thread(target=detector_worker, daemon=True).start()
