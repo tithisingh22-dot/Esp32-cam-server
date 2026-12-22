@@ -1,12 +1,7 @@
-import os
 import time
 import threading
-import urllib.request
 import cv2
 import numpy as np
-import mediapipe as mp
-from mediapipe.tasks import python as mp_python
-from mediapipe.tasks.python import vision
 from flask import Flask, Response, jsonify, render_template_string, request
 
 app = Flask(__name__)
@@ -15,6 +10,8 @@ app.json.compact = True
 state_lock = threading.Lock()
 frame_lock = threading.Lock()
 work_event = threading.Event()
+worker_lock = threading.Lock()
+worker_thread = None
 
 latest_jpeg = None
 pending_frame = None
@@ -22,50 +19,28 @@ last_frame_time = 0.0
 
 last_boxes = []
 last_boxes_time = 0.0
-last_reason = "loading-models"
+last_reason = "waiting-for-frame"
 
 flash_on = False
 alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
 
-FACE_MODEL_PATH = "/tmp/blaze_face_short_range.tflite"
-PERSON_MODEL_PATH = "/tmp/efficientdet_lite0.tflite"
-
-FACE_MODEL_URL = (
-    "https://googleapis.com"
-    "face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+face_default = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
 )
-PERSON_MODEL_URL = (
-    "https://googleapis.com"
-    "object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite"
+face_alt = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
+)
+profile_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_profileface.xml"
+)
+upper_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_upperbody.xml"
 )
 
-
-def ensure_model(path, url):
-    if not os.path.exists(path) or os.path.getsize(path) < 10000:
-        urllib.request.urlretrieve(url, path)
-
-
-def init_detectors():
-    ensure_model(FACE_MODEL_PATH, FACE_MODEL_URL)
-    ensure_model(PERSON_MODEL_PATH, PERSON_MODEL_URL)
-
-    face_opts = vision.FaceDetectorOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=FACE_MODEL_PATH),
-        min_detection_confidence=0.45,
-    )
-    person_opts = vision.ObjectDetectorOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=PERSON_MODEL_PATH),
-        score_threshold=0.40,
-        category_allowlist=["person"],
-        max_results=5,
-    )
-    return (
-        vision.FaceDetector.create_from_options(face_opts),
-        vision.ObjectDetector.create_from_options(person_opts),
-    )
-
+hog = cv2.HOGDescriptor()
+hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
 
 SW_JS = """
 self.addEventListener('notificationclick', function(event) {
@@ -251,19 +226,96 @@ HTML_PAGE = """
 """
 
 
+def detect_face_or_body(gray, check_hog=False):
+    h, w = gray.shape[:2]
+    scale = 1.0
+    work = gray
+    if w < 320:
+        scale = 320.0 / float(w)
+        work = cv2.resize(gray, (320, int(h * scale)), interpolation=cv2.INTER_LINEAR)
+
+    eq = cv2.equalizeHist(work)
+    wh, ww = eq.shape[:2]
+
+    # 1. Frontal & profile face + upper body (upright)
+    for cascade, min_sz, label in (
+        (face_default, (22, 22), "face"),
+        (face_alt, (22, 22), "face"),
+        (profile_cascade, (22, 22), "profile"),
+        (upper_cascade, (38, 38), "upper-body"),
+    ):
+        if cascade.empty():
+            continue
+        hits = cascade.detectMultiScale(eq, scaleFactor=1.08, minNeighbors=2, minSize=min_sz)
+        if len(hits) > 0:
+            return [
+                (int(x / scale), int(y / scale), int(bw / scale), int(bh / scale))
+                for (x, y, bw, bh) in hits
+            ], label
+
+    # 2. Check flipped image for left/right profile faces
+    flipped = cv2.flip(eq, 1)
+    if not profile_cascade.empty():
+        hits = profile_cascade.detectMultiScale(
+            flipped, scaleFactor=1.1, minNeighbors=2, minSize=(22, 22)
+        )
+        if len(hits) > 0:
+            return [
+                (
+                    int((ww - x - bw) / scale),
+                    int(y / scale),
+                    int(bw / scale),
+                    int(bh / scale),
+                )
+                for (x, y, bw, bh) in hits
+            ], "profile"
+
+    # 3. Check 90/270-degree rotated views in case ESP32-CAM is mounted sideways
+    for rot_code, map_fn in (
+        (cv2.ROTATE_90_CLOCKWISE, lambda x, y, bw, bh: (y, wh - x - bw, bh, bw)),
+        (cv2.ROTATE_90_COUNTERCLOCKWISE, lambda x, y, bw, bh: (ww - y - bh, x, bh, bw)),
+    ):
+        rot = cv2.rotate(eq, rot_code)
+        hits = face_default.detectMultiScale(
+            rot, scaleFactor=1.12, minNeighbors=2, minSize=(24, 24)
+        )
+        if len(hits) > 0:
+            out = []
+            for (x, y, bw, bh) in hits:
+                ox, oy, obw, obh = map_fn(x, y, bw, bh)
+                out.append((
+                    max(0, int(ox / scale)),
+                    max(0, int(oy / scale)),
+                    int(obw / scale),
+                    int(obh / scale),
+                ))
+            return out, "face-rot"
+
+    # 4. Full-body HOG check (runs periodically so CPU stays fast)
+    if check_hog:
+        hog_scale = 240.0 / float(w)
+        small = cv2.resize(gray, (240, max(120, int(h * hog_scale))))
+        rects, weights = hog.detectMultiScale(
+            small, winStride=(16, 16), padding=(8, 8), scale=1.08
+        )
+        boxes = []
+        for (x, y, bw, bh), weight in zip(rects, weights):
+            if float(weight) >= 0.30:
+                boxes.append((
+                    int(x / hog_scale),
+                    int(y / hog_scale),
+                    int(bw / hog_scale),
+                    int(bh / hog_scale),
+                ))
+        if boxes:
+            return boxes, "body"
+
+    return [], ""
+
+
 def detector_worker():
     global pending_frame, last_boxes, last_boxes_time
     global thief_alert, last_alert_time, last_reason
-
-    face_detector = None
-    person_detector = None
-    try:
-        face_detector, person_detector = init_detectors()
-        with state_lock:
-            last_reason = "watching"
-    except Exception as exc:
-        with state_lock:
-            last_reason = f"model-err:{type(exc).__name__}"
 
     bg_model = None
     frame_count = 0
@@ -287,48 +339,20 @@ def detector_worker():
             continue
 
         arr = np.frombuffer(raw, dtype=np.uint8)
-        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if bgr is None:
+        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+        if gray is None:
             continue
 
         frame_count += 1
-        h_img, w_img = bgr.shape[:2]
+        h_img, w_img = gray.shape[:2]
         boxes = []
         reason = ""
 
-        # 1. Fast AI Human Face + Body Check (alternating frames to keep CPU load tiny)
-        if face_detector is not None and person_detector is not None:
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        # 1. Check face / upper-body / full-body every 2nd frame (~5-8ms)
+        if frame_count % 2 == 1:
+            boxes, reason = detect_face_or_body(gray, check_hog=(frame_count % 6 == 1))
 
-            if frame_count % 2 == 1:
-                face_res = face_detector.detect(mp_image)
-                for det in face_res.detections:
-                    bb = det.bounding_box
-                    boxes.append((
-                        max(0, int(bb.origin_x)),
-                        max(0, int(bb.origin_y)),
-                        min(w_img, int(bb.width)),
-                        min(h_img, int(bb.height)),
-                    ))
-                if boxes:
-                    reason = "face"
-
-            if not boxes and (frame_count % 3 == 0):
-                person_res = person_detector.detect(mp_image)
-                for det in person_res.detections:
-                    bb = det.bounding_box
-                    boxes.append((
-                        max(0, int(bb.origin_x)),
-                        max(0, int(bb.origin_y)),
-                        min(w_img, int(bb.width)),
-                        min(h_img, int(bb.height)),
-                    ))
-                if boxes:
-                    reason = "human-body"
-
-        # 2. Fast Human Movement Check (< 2ms on every frame)
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        # 2. Check human movement on every frame (< 2ms)
         blurred = cv2.GaussianBlur(gray, (13, 13), 0)
         changed_ratio = 0.0
 
@@ -344,19 +368,19 @@ def detector_worker():
             if changed_ratio > 0.92 and brightness_jump > 35.0:
                 bg_model = blurred.astype("float32")
             else:
-                if not boxes and 0.006 <= changed_ratio <= 0.92:
+                if not boxes and 0.005 <= changed_ratio <= 0.92:
                     thresh = cv2.dilate(thresh, None, iterations=3)
                     contours, _ = cv2.findContours(
                         thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
                     )
                     frame_area = float(h_img * w_img)
                     for c in contours:
-                        if cv2.contourArea(c) < frame_area * 0.008:
+                        if cv2.contourArea(c) < frame_area * 0.006:
                             continue
                         x, y, w, h = cv2.boundingRect(c)
                         boxes.append((int(x), int(y), int(w), int(h)))
                     if boxes:
-                        reason = "movement"
+                        reason = f"motion({changed_ratio*100:.1f}%)"
 
                 if not boxes and changed_ratio < 0.015:
                     cv2.accumulateWeighted(blurred, bg_model, 0.05)
@@ -371,10 +395,17 @@ def detector_worker():
                 last_reason = reason
             elif now - last_alert_time > 4.0:
                 thief_alert = False
-                last_reason = f"watching(m={changed_ratio*100:.1f}%)"
+                last_reason = f"watching(f={frame_count},m={changed_ratio*100:.1f}%)"
 
 
-threading.Thread(target=detector_worker, daemon=True).start()
+def ensure_worker_running():
+    global worker_thread
+    if worker_thread is not None and worker_thread.is_alive():
+        return
+    with worker_lock:
+        if worker_thread is None or not worker_thread.is_alive():
+            worker_thread = threading.Thread(target=detector_worker, daemon=True)
+            worker_thread.start()
 
 
 @app.route("/sw.js")
@@ -395,7 +426,9 @@ def upload():
     if not raw:
         return "0", 400
 
+    ensure_worker_running()
     now = time.time()
+
     with state_lock:
         run_alerts = alerts_enabled
         current_flash = flash_on
