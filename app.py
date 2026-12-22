@@ -24,18 +24,8 @@ alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
 
-face_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-)
-alt_face_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
-)
-profile_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_profileface.xml"
-)
-upper_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_upperbody.xml"
-)
+hog = cv2.HOGDescriptor()
+hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
 
 SW_JS = """
 self.addEventListener('notificationclick', function(event) {
@@ -220,27 +210,37 @@ HTML_PAGE = """
 </html>
 """
 
-def find_human_cascades(eq):
-    for cascade, min_n, min_sz, label in (
-        (alt_face_cascade, 2, (18, 18), "face"),
-        (face_cascade, 2, (18, 18), "face"),
-        (profile_cascade, 2, (18, 18), "profile"),
-        (upper_cascade, 2, (28, 28), "upper-body"),
-    ):
-        if cascade.empty():
+
+def detect_hog_people(gray):
+    h, w = gray.shape[:2]
+    scale = 240.0 / float(w)
+    small = cv2.resize(gray, (240, max(120, int(h * scale))))
+    rects, weights = hog.detectMultiScale(
+        small,
+        winStride=(16, 16),
+        padding=(8, 8),
+        scale=1.08,
+    )
+    boxes = []
+    for (x, y, bw, bh), weight in zip(rects, weights):
+        if float(weight) < 0.35:
             continue
-        hits = cascade.detectMultiScale(
-            eq, scaleFactor=1.08, minNeighbors=min_n, minSize=min_sz
-        )
-        if len(hits) > 0:
-            return [(int(x), int(y), int(w), int(h)) for (x, y, w, h) in hits], label
-    return [], ""
+        boxes.append((
+            int(x / scale),
+            int(y / scale),
+            int(bw / scale),
+            int(bh / scale),
+        ))
+    return boxes
+
 
 def detector_worker():
     global pending_frame, last_boxes, last_boxes_time
     global thief_alert, last_alert_time, last_reason
 
-    prev_blurred = None
+    bg_model = None
+    frame_count = 0
+
     while True:
         work_event.wait()
         work_event.clear()
@@ -254,7 +254,7 @@ def detector_worker():
         with state_lock:
             run_alerts = alerts_enabled
         if not run_alerts:
-            prev_blurred = None
+            bg_model = None
             with state_lock:
                 last_reason = "off"
             continue
@@ -264,40 +264,50 @@ def detector_worker():
         if gray is None:
             continue
 
+        frame_count += 1
         h_img, w_img = gray.shape[:2]
-        eq = cv2.equalizeHist(gray)
-        boxes, reason = find_human_cascades(eq)
+        blurred = cv2.GaussianBlur(gray, (15, 15), 0)
 
-        blurred = cv2.GaussianBlur(gray, (13, 13), 0)
-        if not boxes and prev_blurred is not None and prev_blurred.shape == blurred.shape:
-            diff = cv2.absdiff(prev_blurred, blurred)
-            _, thresh = cv2.threshold(diff, 20, 255, cv2.THRESH_BINARY)
-            changed_ratio = float(np.count_nonzero(thresh)) / float(h_img * w_img)
+        if bg_model is None or bg_model.shape != blurred.shape:
+            bg_model = blurred.astype("float32")
+            continue
 
-            # Ignore global flash/exposure jumps affecting > 65% of the frame
-            if 0.015 <= changed_ratio <= 0.65:
-                thresh = cv2.dilate(thresh, None, iterations=2)
-                contours, _ = cv2.findContours(
-                    thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-                )
-                frame_area = float(h_img * w_img)
-                human_motion = []
-                for c in contours:
-                    area = cv2.contourArea(c)
-                    if area < frame_area * 0.025:
-                        continue
-                    x, y, w, h = cv2.boundingRect(c)
-                    aspect = float(h) / float(max(1, w))
-                    # Keep body/torso/head-sized blobs (filters thin lines and tiny noise)
-                    if 0.45 <= aspect <= 3.5:
-                        human_motion.append((int(x), int(y), int(w), int(h)))
-                if human_motion:
-                    boxes = human_motion
-                    reason = "human-motion"
+        diff = cv2.absdiff(blurred, cv2.convertScaleAbs(bg_model))
+        _, thresh = cv2.threshold(diff, 18, 255, cv2.THRESH_BINARY)
+        changed_ratio = float(np.count_nonzero(thresh)) / float(h_img * w_img)
 
-        prev_blurred = blurred
+        if changed_ratio > 0.65:
+            bg_model = blurred.astype("float32")
+            continue
+
+        cv2.accumulateWeighted(blurred, bg_model, 0.08)
+
+        boxes = []
+        reason = "watching"
+
+        if changed_ratio >= 0.01:
+            thresh = cv2.dilate(thresh, None, iterations=3)
+            contours, _ = cv2.findContours(
+                thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            frame_area = float(h_img * w_img)
+            for c in contours:
+                if cv2.contourArea(c) < frame_area * 0.015:
+                    continue
+                x, y, w, h = cv2.boundingRect(c)
+                aspect = float(h) / float(max(1, w))
+                if 0.35 <= aspect <= 4.0:
+                    boxes.append((int(x), int(y), int(w), int(h)))
+            if boxes:
+                reason = "movement"
+
+        if not boxes and (frame_count % 5 == 0):
+            hog_boxes = detect_hog_people(gray)
+            if hog_boxes:
+                boxes = hog_boxes
+                reason = "human"
+
         now = time.time()
-
         with state_lock:
             if boxes:
                 last_boxes = boxes
@@ -309,15 +319,19 @@ def detector_worker():
                 thief_alert = False
                 last_reason = "watching"
 
+
 threading.Thread(target=detector_worker, daemon=True).start()
+
 
 @app.route("/sw.js")
 def service_worker():
     return Response(SW_JS, mimetype="application/javascript")
 
+
 @app.route("/")
 def index():
     return render_template_string(HTML_PAGE)
+
 
 @app.route("/upload", methods=["POST"])
 def upload():
@@ -362,6 +376,7 @@ def upload():
 
     return ("1" if current_flash else "0"), 200
 
+
 @app.route("/latest.jpg")
 def latest_jpg():
     with frame_lock:
@@ -373,6 +388,7 @@ def latest_jpg():
         mimetype="image/jpeg",
         headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
     )
+
 
 @app.route("/state", methods=["GET", "POST"])
 def state():
@@ -402,3 +418,7 @@ def state():
                 "reason": last_reason,
             }
         )
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000)
