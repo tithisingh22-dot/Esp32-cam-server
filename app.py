@@ -27,6 +27,13 @@ last_alert_time = 0.0
 hog = cv2.HOGDescriptor()
 hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
 
+face_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+)
+upper_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_upperbody.xml"
+)
+
 SW_JS = """
 self.addEventListener('notificationclick', function(event) {
   event.notification.close();
@@ -211,10 +218,23 @@ HTML_PAGE = """
 """
 
 
-def detect_hog_people(gray):
+def detect_person_shape(gray):
     h, w = gray.shape[:2]
-    scale = 240.0 / float(w)
-    small = cv2.resize(gray, (240, max(120, int(h * scale))))
+    scale = 180.0 / float(w)
+    small = cv2.resize(gray, (180, max(90, int(h * scale))))
+    eq = cv2.equalizeHist(small)
+
+    # 1. Fast close-up face / upper-body check (~3-4ms)
+    for cascade, min_sz in ((face_cascade, (16, 16)), (upper_cascade, (28, 28))):
+        if not cascade.empty():
+            hits = cascade.detectMultiScale(eq, scaleFactor=1.12, minNeighbors=2, minSize=min_sz)
+            if len(hits) > 0:
+                return [
+                    (int(x / scale), int(y / scale), int(bw / scale), int(bh / scale))
+                    for (x, y, bw, bh) in hits
+                ]
+
+    # 2. Full-body HOG check (~6ms at 180px width)
     rects, weights = hog.detectMultiScale(
         small,
         winStride=(16, 16),
@@ -223,14 +243,13 @@ def detect_hog_people(gray):
     )
     boxes = []
     for (x, y, bw, bh), weight in zip(rects, weights):
-        if float(weight) < 0.35:
-            continue
-        boxes.append((
-            int(x / scale),
-            int(y / scale),
-            int(bw / scale),
-            int(bh / scale),
-        ))
+        if float(weight) >= 0.30:
+            boxes.append((
+                int(x / scale),
+                int(y / scale),
+                int(bw / scale),
+                int(bh / scale),
+            ))
     return boxes
 
 
@@ -266,46 +285,51 @@ def detector_worker():
 
         frame_count += 1
         h_img, w_img = gray.shape[:2]
-        blurred = cv2.GaussianBlur(gray, (15, 15), 0)
+        blurred = cv2.GaussianBlur(gray, (13, 13), 0)
 
         if bg_model is None or bg_model.shape != blurred.shape:
             bg_model = blurred.astype("float32")
             continue
 
-        diff = cv2.absdiff(blurred, cv2.convertScaleAbs(bg_model))
-        _, thresh = cv2.threshold(diff, 18, 255, cv2.THRESH_BINARY)
+        bg_uint8 = cv2.convertScaleAbs(bg_model)
+        diff = cv2.absdiff(blurred, bg_uint8)
+        _, thresh = cv2.threshold(diff, 16, 255, cv2.THRESH_BINARY)
         changed_ratio = float(np.count_nonzero(thresh)) / float(h_img * w_img)
+        brightness_jump = abs(float(np.mean(blurred)) - float(np.mean(bg_uint8)))
 
-        if changed_ratio > 0.65:
+        # Only reset background when flash/room light flips (>92% pixels & big brightness shift)
+        if changed_ratio > 0.92 and brightness_jump > 35.0:
             bg_model = blurred.astype("float32")
             continue
-
-        cv2.accumulateWeighted(blurred, bg_model, 0.08)
 
         boxes = []
         reason = "watching"
 
-        if changed_ratio >= 0.01:
+        # 1. Detect movement & close-up body blocking the camera (1% to 92% of screen)
+        if 0.008 <= changed_ratio <= 0.92:
             thresh = cv2.dilate(thresh, None, iterations=3)
             contours, _ = cv2.findContours(
                 thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
             frame_area = float(h_img * w_img)
             for c in contours:
-                if cv2.contourArea(c) < frame_area * 0.015:
+                if cv2.contourArea(c) < frame_area * 0.01:
                     continue
                 x, y, w, h = cv2.boundingRect(c)
-                aspect = float(h) / float(max(1, w))
-                if 0.35 <= aspect <= 4.0:
-                    boxes.append((int(x), int(y), int(w), int(h)))
+                boxes.append((int(x), int(y), int(w), int(h)))
             if boxes:
-                reason = "movement"
+                reason = "human-motion"
 
-        if not boxes and (frame_count % 5 == 0):
-            hog_boxes = detect_hog_people(gray)
-            if hog_boxes:
-                boxes = hog_boxes
+        # 2. Every 4th frame, check face/upper-body/HOG so even a motionless person stays detected
+        if not boxes and (frame_count % 4 == 0):
+            shape_boxes = detect_person_shape(gray)
+            if shape_boxes:
+                boxes = shape_boxes
                 reason = "human"
+
+        # Only update background when scene is quiet (prevents absorbing a standing person)
+        if not boxes and changed_ratio < 0.015:
+            cv2.accumulateWeighted(blurred, bg_model, 0.06)
 
         now = time.time()
         with state_lock:
@@ -315,7 +339,7 @@ def detector_worker():
                 thief_alert = True
                 last_alert_time = now
                 last_reason = reason
-            elif now - last_alert_time > 5.0:
+            elif now - last_alert_time > 4.0:
                 thief_alert = False
                 last_reason = "watching"
 
