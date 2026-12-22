@@ -1,3 +1,4 @@
+
 import time
 import threading
 import cv2
@@ -226,7 +227,7 @@ HTML_PAGE = """
 """
 
 
-def detect_face_or_body(gray, check_hog=False):
+def detect_human_only(gray, check_hog=True):
     h, w = gray.shape[:2]
     scale = 1.0
     work = gray
@@ -237,27 +238,29 @@ def detect_face_or_body(gray, check_hog=False):
     eq = cv2.equalizeHist(work)
     wh, ww = eq.shape[:2]
 
-    # 1. Frontal & profile face + upper body (upright)
-    for cascade, min_sz, label in (
-        (face_default, (22, 22), "face"),
-        (face_alt, (22, 22), "face"),
-        (profile_cascade, (22, 22), "profile"),
-        (upper_cascade, (38, 38), "upper-body"),
+    # 1. Frontal face, side profile & upper body (strict minNeighbors ignores curtain folds)
+    for cascade, min_n, min_sz, label in (
+        (face_default, 5, (28, 28), "human-face"),
+        (face_alt, 5, (28, 28), "human-face"),
+        (profile_cascade, 5, (28, 28), "human-profile"),
+        (upper_cascade, 6, (52, 52), "human-upper-body"),
     ):
         if cascade.empty():
             continue
-        hits = cascade.detectMultiScale(eq, scaleFactor=1.08, minNeighbors=2, minSize=min_sz)
+        hits = cascade.detectMultiScale(
+            eq, scaleFactor=1.1, minNeighbors=min_n, minSize=min_sz
+        )
         if len(hits) > 0:
             return [
                 (int(x / scale), int(y / scale), int(bw / scale), int(bh / scale))
                 for (x, y, bw, bh) in hits
             ], label
 
-    # 2. Check flipped image for left/right profile faces
+    # 2. Flipped side-profile face
     flipped = cv2.flip(eq, 1)
     if not profile_cascade.empty():
         hits = profile_cascade.detectMultiScale(
-            flipped, scaleFactor=1.1, minNeighbors=2, minSize=(22, 22)
+            flipped, scaleFactor=1.1, minNeighbors=5, minSize=(28, 28)
         )
         if len(hits) > 0:
             return [
@@ -268,30 +271,9 @@ def detect_face_or_body(gray, check_hog=False):
                     int(bh / scale),
                 )
                 for (x, y, bw, bh) in hits
-            ], "profile"
+            ], "human-profile"
 
-    # 3. Check 90/270-degree rotated views in case ESP32-CAM is mounted sideways
-    for rot_code, map_fn in (
-        (cv2.ROTATE_90_CLOCKWISE, lambda x, y, bw, bh: (y, wh - x - bw, bh, bw)),
-        (cv2.ROTATE_90_COUNTERCLOCKWISE, lambda x, y, bw, bh: (ww - y - bh, x, bh, bw)),
-    ):
-        rot = cv2.rotate(eq, rot_code)
-        hits = face_default.detectMultiScale(
-            rot, scaleFactor=1.12, minNeighbors=2, minSize=(24, 24)
-        )
-        if len(hits) > 0:
-            out = []
-            for (x, y, bw, bh) in hits:
-                ox, oy, obw, obh = map_fn(x, y, bw, bh)
-                out.append((
-                    max(0, int(ox / scale)),
-                    max(0, int(oy / scale)),
-                    int(obw / scale),
-                    int(obh / scale),
-                ))
-            return out, "face-rot"
-
-    # 4. Full-body HOG check (runs periodically so CPU stays fast)
+    # 3. Full-body pedestrian detector (HOG)
     if check_hog:
         hog_scale = 240.0 / float(w)
         small = cv2.resize(gray, (240, max(120, int(h * hog_scale))))
@@ -300,7 +282,7 @@ def detect_face_or_body(gray, check_hog=False):
         )
         boxes = []
         for (x, y, bw, bh), weight in zip(rects, weights):
-            if float(weight) >= 0.30:
+            if float(weight) >= 0.50:
                 boxes.append((
                     int(x / hog_scale),
                     int(y / hog_scale),
@@ -308,7 +290,7 @@ def detect_face_or_body(gray, check_hog=False):
                     int(bh / hog_scale),
                 ))
         if boxes:
-            return boxes, "body"
+            return boxes, "human-body"
 
     return [], ""
 
@@ -317,8 +299,10 @@ def detector_worker():
     global pending_frame, last_boxes, last_boxes_time
     global thief_alert, last_alert_time, last_reason
 
-    bg_model = None
+    prev_blurred = None
     frame_count = 0
+    human_streak = 0
+    last_human_seen = 0.0
 
     while True:
         work_event.wait()
@@ -333,7 +317,8 @@ def detector_worker():
         with state_lock:
             run_alerts = alerts_enabled
         if not run_alerts:
-            bg_model = None
+            prev_blurred = None
+            human_streak = 0
             with state_lock:
                 last_reason = "off"
             continue
@@ -345,57 +330,57 @@ def detector_worker():
 
         frame_count += 1
         h_img, w_img = gray.shape[:2]
-        boxes = []
-        reason = ""
-
-        # 1. Check face / upper-body / full-body every 2nd frame (~5-8ms)
-        if frame_count % 2 == 1:
-            boxes, reason = detect_face_or_body(gray, check_hog=(frame_count % 6 == 1))
-
-        # 2. Check human movement on every frame (< 2ms)
-        blurred = cv2.GaussianBlur(gray, (13, 13), 0)
-        changed_ratio = 0.0
-
-        if bg_model is None or bg_model.shape != blurred.shape:
-            bg_model = blurred.astype("float32")
-        else:
-            bg_uint8 = cv2.convertScaleAbs(bg_model)
-            diff = cv2.absdiff(blurred, bg_uint8)
-            _, thresh = cv2.threshold(diff, 15, 255, cv2.THRESH_BINARY)
-            changed_ratio = float(np.count_nonzero(thresh)) / float(h_img * w_img)
-            brightness_jump = abs(float(np.mean(blurred)) - float(np.mean(bg_uint8)))
-
-            if changed_ratio > 0.92 and brightness_jump > 35.0:
-                bg_model = blurred.astype("float32")
-            else:
-                if not boxes and 0.005 <= changed_ratio <= 0.92:
-                    thresh = cv2.dilate(thresh, None, iterations=3)
-                    contours, _ = cv2.findContours(
-                        thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-                    )
-                    frame_area = float(h_img * w_img)
-                    for c in contours:
-                        if cv2.contourArea(c) < frame_area * 0.006:
-                            continue
-                        x, y, w, h = cv2.boundingRect(c)
-                        boxes.append((int(x), int(y), int(w), int(h)))
-                    if boxes:
-                        reason = f"motion({changed_ratio*100:.1f}%)"
-
-                if not boxes and changed_ratio < 0.015:
-                    cv2.accumulateWeighted(blurred, bg_model, 0.05)
-
         now = time.time()
+
+        # Step 1: Detect actual human (face, profile, upper body, or full body)
+        boxes, reason = detect_human_only(gray, check_hog=(frame_count % 3 == 1))
+
+        if boxes:
+            human_streak += 1
+            last_human_seen = now
+        else:
+            human_streak = 0
+
+        # Step 2: Track human movement ONLY while a human is actively present (within 2.5s)
+        blurred = cv2.GaussianBlur(gray, (15, 15), 0)
+        if (
+            not boxes
+            and (now - last_human_seen <= 2.5)
+            and prev_blurred is not None
+            and prev_blurred.shape == blurred.shape
+        ):
+            diff = cv2.absdiff(prev_blurred, blurred)
+            _, thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
+            changed_ratio = float(np.count_nonzero(thresh)) / float(h_img * w_img)
+            if 0.02 <= changed_ratio <= 0.85:
+                thresh = cv2.dilate(thresh, None, iterations=2)
+                contours, _ = cv2.findContours(
+                    thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                frame_area = float(h_img * w_img)
+                for c in contours:
+                    if cv2.contourArea(c) < frame_area * 0.025:
+                        continue
+                    x, y, w, h = cv2.boundingRect(c)
+                    aspect = float(h) / float(max(1, w))
+                    if 0.45 <= aspect <= 3.2:
+                        boxes.append((int(x), int(y), int(w), int(h)))
+                if boxes:
+                    reason = "human-movement"
+
+        prev_blurred = blurred
+
         with state_lock:
-            if boxes:
+            # Require 2 consecutive human confirmations or active human-movement tracking
+            if human_streak >= 2 or reason == "human-movement":
                 last_boxes = boxes
                 last_boxes_time = now
                 thief_alert = True
                 last_alert_time = now
                 last_reason = reason
-            elif now - last_alert_time > 4.0:
+            elif now - last_alert_time > 3.5:
                 thief_alert = False
-                last_reason = f"watching(f={frame_count},m={changed_ratio*100:.1f}%)"
+                last_reason = f"watching-humans(f={frame_count})"
 
 
 def ensure_worker_running():
