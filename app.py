@@ -37,20 +37,41 @@ POSE_MODEL_URL = (
     "pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
 )
 
-def ensure_pose_model():
-    if not os.path.exists(POSE_MODEL_PATH) or os.path.getsize(POSE_MODEL_PATH) < 100000:
-        urllib.request.urlretrieve(POSE_MODEL_URL, POSE_MODEL_PATH)
+FACE_MODEL_PATH = "/tmp/blaze_face_short_range.tflite"
+FACE_MODEL_URL = (
+    "https://googleapis.com"
+    "face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+)
 
-def create_pose_landmarker():
-    ensure_pose_model()
-    options = vision.PoseLandmarkerOptions(
+def download_file_atomic(url, dest_path, min_bytes):
+    if os.path.exists(dest_path) and os.path.getsize(dest_path) >= min_bytes:
+        return
+    tmp_path = f"{dest_path}.part.{os.getpid()}"
+    urllib.request.urlretrieve(url, tmp_path)
+    if os.path.getsize(tmp_path) < min_bytes:
+        raise RuntimeError(f"Downloaded file too small: {dest_path}")
+    os.replace(tmp_path, dest_path)
+
+def create_detectors():
+    download_file_atomic(POSE_MODEL_URL, POSE_MODEL_PATH, 100000)
+    download_file_atomic(FACE_MODEL_URL, FACE_MODEL_PATH, 50000)
+
+    pose_options = vision.PoseLandmarkerOptions(
         base_options=mp_python.BaseOptions(model_asset_path=POSE_MODEL_PATH),
         running_mode=vision.RunningMode.IMAGE,
         num_poses=3,
         min_pose_detection_confidence=0.55,
         min_pose_presence_confidence=0.55,
     )
-    return vision.PoseLandmarker.create_from_options(options)
+    face_options = vision.FaceDetectorOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=FACE_MODEL_PATH),
+        running_mode=vision.RunningMode.IMAGE,
+        min_detection_confidence=0.55,
+    )
+    return (
+        vision.PoseLandmarker.create_from_options(pose_options),
+        vision.FaceDetector.create_from_options(face_options),
+    )
 
 SW_JS = """
 self.addEventListener('notificationclick', function(event) {
@@ -235,44 +256,55 @@ HTML_PAGE = """
 </html>
 """
 
-def extract_human_boxes(pose_result, w_img, h_img):
+def extract_human_boxes(pose_result, face_result, w_img, h_img):
     boxes = []
-    if not pose_result or not pose_result.pose_landmarks:
-        return boxes
 
-    for landmarks in pose_result.pose_landmarks:
-        visible = [lm for lm in landmarks if getattr(lm, "visibility", 1.0) >= 0.45]
-        # Require at least 4 genuine human body/head landmarks (blocks curtains/objects)
-        if len(visible) < 4:
-            continue
+    if pose_result and pose_result.pose_landmarks:
+        for landmarks in pose_result.pose_landmarks:
+            visible = [lm for lm in landmarks if getattr(lm, "visibility", 1.0) >= 0.50]
+            if len(visible) < 5:
+                continue
 
-        xs = [lm.x * w_img for lm in visible]
-        ys = [lm.y * h_img for lm in visible]
+            xs = [lm.x * w_img for lm in visible]
+            ys = [lm.y * h_img for lm in visible]
 
-        x1 = max(0, int(min(xs) - 18))
-        # Extend top margin by 32px above eyes/ears so head & hair are inside the box
-        y1 = max(0, int(min(ys) - 32))
-        x2 = min(w_img, int(max(xs) + 18))
-        y2 = min(h_img, int(max(ys) + 18))
+            x1 = max(0, int(min(xs) - 18))
+            y1 = max(0, int(min(ys) - 34))
+            x2 = min(w_img, int(max(xs) + 18))
+            y2 = min(h_img, int(max(ys) + 18))
 
-        bw = x2 - x1
-        bh = y2 - y1
-        if bw >= 24 and bh >= 24:
-            boxes.append((x1, y1, bw, bh))
+            bw = x2 - x1
+            bh = y2 - y1
+            if bw >= 24 and bh >= 24:
+                boxes.append((x1, y1, bw, bh))
+
+    if not boxes and face_result and face_result.detections:
+        for det in face_result.detections:
+            bb = det.bounding_box
+            x1 = max(0, int(bb.origin_x - 12))
+            y1 = max(0, int(bb.origin_y - 26))
+            x2 = min(w_img, int(bb.origin_x + bb.width + 12))
+            y2 = min(h_img, int(bb.origin_y + bb.height + 12))
+            bw = x2 - x1
+            bh = y2 - y1
+            if bw >= 20 and bh >= 20:
+                boxes.append((x1, y1, bw, bh))
+
     return boxes
 
 def detector_worker():
     global pending_frame, last_boxes, last_boxes_time
     global thief_alert, last_alert_time, last_reason
 
-    landmarker = None
+    pose_detector = None
+    face_detector = None
     try:
-        landmarker = create_pose_landmarker()
+        pose_detector, face_detector = create_detectors()
         with state_lock:
             last_reason = "watching-humans"
     except Exception as exc:
         with state_lock:
-            last_reason = f"pose-err:{type(exc).__name__}"
+            last_reason = f"model-err:{type(exc).__name__}"
 
     prev_gray = None
     prev_centers = []
@@ -297,7 +329,7 @@ def detector_worker():
                 last_reason = "off"
             continue
 
-        if landmarker is None:
+        if pose_detector is None or face_detector is None:
             continue
 
         arr = np.frombuffer(raw, dtype=np.uint8)
@@ -310,14 +342,14 @@ def detector_worker():
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-        result = landmarker.detect(mp_image)
-        boxes = extract_human_boxes(result, w_img, h_img)
+        pose_res = pose_detector.detect(mp_image)
+        face_res = None if pose_res.pose_landmarks else face_detector.detect(mp_image)
+        boxes = extract_human_boxes(pose_res, face_res, w_img, h_img)
 
         gray = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (11, 11), 0)
         reason = ""
 
         if boxes:
-            # Check if the detected human is moving (landmark shift or pixel change inside human box)
             centers = [(x + w // 2, y + h // 2) for (x, y, w, h) in boxes]
             moved = False
 
@@ -335,7 +367,7 @@ def detector_worker():
                         break
 
             prev_centers = centers
-            reason = "human-movement" if moved else "human-body-head"
+            reason = "human-movement" if moved else "human-head-body"
         else:
             prev_centers = []
 
