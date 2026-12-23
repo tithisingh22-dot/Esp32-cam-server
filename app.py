@@ -1,11 +1,21 @@
+import base64
+import json
+import os
 import time
 import threading
 import cv2
 import numpy as np
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from flask import Flask, Response, jsonify, render_template_string, request
+from pywebpush import webpush, WebPushException
 
 app = Flask(__name__)
 app.json.compact = True
+
+PUSH_COOLDOWN_SEC = 12.0
+SUBS_FILE = "/tmp/push_subs.json"
+VAPID_PEM_FILE = "/tmp/vapid_private.pem"
 
 state_lock = threading.Lock()
 frame_lock = threading.Lock()
@@ -25,6 +35,93 @@ flash_on = False
 alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
+last_push_time = 0.0
+
+def load_or_create_vapid():
+    if os.path.exists(VAPID_PEM_FILE):
+        try:
+            with open(VAPID_PEM_FILE, "rb") as f:
+                private_key = serialization.load_pem_private_key(f.read(), password=None)
+        except Exception:
+            private_key = None
+    else:
+        private_key = None
+
+    if private_key is None:
+        private_key = ec.generate_private_key(ec.SECP256R1())
+        pem_bytes = private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        tmp_pem = f"{VAPID_PEM_FILE}.tmp.{os.getpid()}"
+        with open(tmp_pem, "wb") as f:
+            f.write(pem_bytes)
+        os.replace(tmp_pem, VAPID_PEM_FILE)
+
+    pub_bytes = private_key.public_key().public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    pub_b64 = base64.urlsafe_b64encode(pub_bytes).rstrip(b"=").decode("ascii")
+    return VAPID_PEM_FILE, pub_b64
+
+VAPID_PRIVATE_PATH, VAPID_PUBLIC_KEY = load_or_create_vapid()
+
+def load_subscriptions():
+    if not os.path.exists(SUBS_FILE):
+        return []
+    try:
+        with open(SUBS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def save_subscriptions(subs):
+    try:
+        tmp_sub = f"{SUBS_FILE}.tmp.{os.getpid()}"
+        with open(tmp_sub, "w", encoding="utf-8") as f:
+            json.dump(subs, f)
+        os.replace(tmp_sub, SUBS_FILE)
+    except Exception:
+        pass
+
+push_subscriptions = load_subscriptions()
+
+def send_web_push_all(reason_text):
+    with state_lock:
+        subs = list(push_subscriptions)
+    if not subs:
+        return
+
+    payload = json.dumps({
+        "title": "THIEF ALERT",
+        "body": f"Human detected ({reason_text}) on ESP32-CAM",
+    })
+
+    dead_endpoints = []
+    for sub in subs:
+        try:
+            webpush(
+                subscription_info=sub,
+                data=payload,
+                vapid_private_key=VAPID_PRIVATE_PATH,
+                vapid_claims={"sub": "mailto:alert@esp32cam.local"},
+                ttl=60,
+            )
+        except WebPushException as exc:
+            if exc.response is not None and exc.response.status_code in (404, 410):
+                dead_endpoints.append(sub.get("endpoint"))
+        except Exception:
+            pass
+
+    if dead_endpoints:
+        with state_lock:
+            push_subscriptions[:] = [
+                s for s in push_subscriptions if s.get("endpoint") not in dead_endpoints
+            ]
+            save_subscriptions(push_subscriptions)
 
 face_default = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -43,14 +140,47 @@ hog = cv2.HOGDescriptor()
 hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
 
 SW_JS = """
+self.addEventListener('install', function(event) {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', function(event) {
+  event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener('push', function(event) {
+  let data = { title: 'THIEF ALERT', body: 'Human detected on ESP32-CAM' };
+  if (event.data) {
+    try {
+      data = event.data.json();
+    } catch (e) {
+      data.body = event.data.text();
+    }
+  }
+  event.waitUntil(
+    self.registration.showNotification(data.title, {
+      body: data.body,
+      tag: 'esp32-thief',
+      renotify: true,
+      requireInteraction: true,
+      vibrate: [500, 150, 500, 150, 800],
+      data: { url: '/?autobeep=1' }
+    })
+  );
+});
+
 self.addEventListener('notificationclick', function(event) {
   event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/?autobeep=1';
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function(list) {
       for (const c of list) {
-        if ('focus' in c) return c.focus();
+        if ('focus' in c) {
+          c.postMessage({ type: 'PLAY_ALARM' });
+          return c.focus();
+        }
       }
-      if (clients.openWindow) return clients.openWindow('/');
+      if (clients.openWindow) return clients.openWindow(targetUrl);
     })
   );
 });
@@ -77,20 +207,25 @@ HTML_PAGE = """
   <div>
     <button id="flashBtn" onclick="toggle('flash')">Flash: OFF</button>
     <button id="alertsBtn" onclick="toggle('alerts')">Alerts: ON</button>
-    <button id="notifyBtn" onclick="enableNotifyAndBeep()">Enable Beep + Notify</button>
+    <button id="notifyBtn" onclick="enableBackgroundPush()">Enable Background Alert</button>
   </div>
   <p id="status">Checking camera...</p>
   <script>
+    const VAPID_PUBLIC_KEY = {{ vapid_key | tojson }};
     const img = document.getElementById('cam');
     let busy = false;
     let soundEnabled = false;
     let lastBeepAt = 0;
-    let swReg = null;
 
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').then((reg) => {
-        swReg = reg;
-      }).catch(() => {});
+    function urlBase64ToUint8Array(base64String) {
+      const padding = '='.repeat((4 - base64String.length % 4) % 4);
+      const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+      const rawData = window.atob(base64);
+      const outputArray = new Uint8Array(rawData.length);
+      for (let i = 0; i < rawData.length; ++i) {
+        outputArray[i] = rawData.charCodeAt(i);
+      }
+      return outputArray;
     }
 
     function buildBeepWavUrl() {
@@ -144,28 +279,55 @@ HTML_PAGE = """
       } catch (e) {}
     }
 
-    async function showPhoneNotification() {
-      try {
-        if (!('Notification' in window) || Notification.permission !== 'granted') return;
-        const reg = swReg || (await navigator.serviceWorker.ready);
-        await reg.showNotification('THIEF ALERT', {
-          body: 'Human detected on ESP32-CAM',
-          tag: 'esp32-thief',
-          renotify: true,
-          vibrate: [250, 100, 250]
-        });
-      } catch (e) {}
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker.addEventListener('message', (event) => {
+        if (event.data && event.data.type === 'PLAY_ALARM') {
+          soundEnabled = true;
+          playBeep();
+        }
+      });
     }
 
-    async function enableNotifyAndBeep() {
+    if (window.location.search.includes('autobeep=1')) {
+      soundEnabled = true;
+      playBeep();
+    }
+
+    async function enableBackgroundPush() {
       soundEnabled = true;
       lastBeepAt = 0;
       playBeep();
-      document.getElementById('notifyBtn').textContent = 'Beep: ON';
-      if ('Notification' in window) {
-        const perm = await Notification.requestPermission();
-        document.getElementById('notifyBtn').textContent =
-          perm === 'granted' ? 'Beep + Notify: ON' : 'Beep: ON (Notify Blocked)';
+      const btn = document.getElementById('notifyBtn');
+
+      if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+        btn.textContent = 'Push Not Supported';
+        return;
+      }
+
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        btn.textContent = 'Permission Blocked';
+        return;
+      }
+
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        let sub = await reg.pushManager.getSubscription();
+        if (!sub) {
+          sub = await reg.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
+          });
+        }
+        await fetch('/subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(sub.toJSON())
+        });
+        btn.textContent = 'Background Alert: ON';
+      } catch (e) {
+        btn.textContent = 'Push Error (Retry)';
       }
     }
 
@@ -191,14 +353,13 @@ HTML_PAGE = """
         document.getElementById('alertsBtn').textContent = 'Alerts: ' + (s.alerts ? 'ON' : 'OFF');
         const age = s.last_frame_age !== null ? `${s.last_frame_age}s ago` : 'no frames yet';
         document.getElementById('status').textContent =
-          `Last frame: ${age} (${s.bytes} B) | Detector: ${s.reason}`;
+          `Last frame: ${age} (${s.bytes} B) | Detector: ${s.reason} | Subs: ${s.subs}`;
         document.getElementById('alert').textContent = s.thief_alert ? 'THIEF ALERT' : '';
 
         const nowMs = Date.now();
         if (soundEnabled && s.thief_alert && (nowMs - lastBeepAt >= 3000)) {
           lastBeepAt = nowMs;
           playBeep();
-          showPhoneNotification();
         }
       } catch (e) {}
     }
@@ -225,6 +386,14 @@ HTML_PAGE = """
 </html>
 """
 
+def boxes_overlap(box_a, box_b, pad=30):
+    ax1, ay1, aw, ah = box_a
+    ax2, ay2 = ax1 + aw, ay1 + ah
+    bx1, by1, bw, bh = box_b
+    bx1, by1 = bx1 - pad, by1 - pad
+    bx2, by2 = bx1 + bw + (2 * pad), by1 + bh + (2 * pad)
+    return not (ax2 < bx1 or ax1 > bx2 or ay2 < by1 or ay1 > by2)
+
 def detect_human_only(gray, check_hog=True):
     h, w = gray.shape[:2]
     scale = 1.0
@@ -236,7 +405,6 @@ def detect_human_only(gray, check_hog=True):
     eq = cv2.equalizeHist(work)
     wh, ww = eq.shape[:2]
 
-    # 1. Frontal face, side profile & upper body (strict minNeighbors ignores curtain folds)
     for cascade, min_n, min_sz, label in (
         (face_default, 5, (28, 28), "human-face"),
         (face_alt, 5, (28, 28), "human-face"),
@@ -251,7 +419,6 @@ def detect_human_only(gray, check_hog=True):
         if len(hits) > 0:
             boxes = []
             for (x, y, bw, bh) in hits:
-                # Expand top of box slightly so head & hair are framed inside
                 x1 = max(0, int((x - 6) / scale))
                 y1 = max(0, int((y - 16) / scale))
                 w1 = min(w - x1, int((bw + 12) / scale))
@@ -259,7 +426,6 @@ def detect_human_only(gray, check_hog=True):
                 boxes.append((x1, y1, w1, h1))
             return boxes, label
 
-    # 2. Flipped side-profile face
     flipped = cv2.flip(eq, 1)
     if not profile_cascade.empty():
         hits = profile_cascade.detectMultiScale(
@@ -276,7 +442,6 @@ def detect_human_only(gray, check_hog=True):
                 boxes.append((x1, y1, w1, h1))
             return boxes, "human-profile"
 
-    # 3. Full-body pedestrian detector (HOG)
     if check_hog:
         hog_scale = 240.0 / float(w)
         small = cv2.resize(gray, (240, max(120, int(h * hog_scale))))
@@ -299,12 +464,13 @@ def detect_human_only(gray, check_hog=True):
 
 def detector_worker():
     global pending_frame, last_boxes, last_boxes_time
-    global thief_alert, last_alert_time, last_reason
+    global thief_alert, last_alert_time, last_reason, last_push_time
 
     prev_blurred = None
     frame_count = 0
     human_streak = 0
     last_human_seen = 0.0
+    last_human_boxes = []
 
     while True:
         work_event.wait()
@@ -321,6 +487,7 @@ def detector_worker():
         if not run_alerts:
             prev_blurred = None
             human_streak = 0
+            last_human_boxes = []
             with state_lock:
                 last_reason = "off"
             continue
@@ -334,20 +501,21 @@ def detector_worker():
         h_img, w_img = gray.shape[:2]
         now = time.time()
 
-        # Step 1: Detect actual human (face, profile, upper body, or full body)
         boxes, reason = detect_human_only(gray, check_hog=(frame_count % 3 == 1))
 
         if boxes:
             human_streak += 1
             last_human_seen = now
+            last_human_boxes = boxes
         else:
             human_streak = 0
 
-        # Step 2: Track human movement ONLY while a human was recently seen (within 2.5s)
+        # Track movement ONLY within 1.0s and overlapping the confirmed human's position
         blurred = cv2.GaussianBlur(gray, (15, 15), 0)
         if (
             not boxes
-            and (now - last_human_seen <= 2.5)
+            and last_human_boxes
+            and (now - last_human_seen <= 1.0)
             and prev_blurred is not None
             and prev_blurred.shape == blurred.shape
         ):
@@ -364,14 +532,18 @@ def detector_worker():
                     if cv2.contourArea(c) < frame_area * 0.025:
                         continue
                     x, y, w, h = cv2.boundingRect(c)
+                    cand = (int(x), int(y), int(w), int(h))
                     aspect = float(h) / float(max(1, w))
-                    if 0.45 <= aspect <= 3.2:
-                        boxes.append((int(x), int(y), int(w), int(h)))
+                    if (0.45 <= aspect <= 3.2) and any(
+                        boxes_overlap(cand, hb) for hb in last_human_boxes
+                    ):
+                        boxes.append(cand)
                 if boxes:
                     reason = "human-movement"
 
         prev_blurred = blurred
 
+        should_push = False
         with state_lock:
             if human_streak >= 2 or reason == "human-movement":
                 last_boxes = boxes
@@ -379,9 +551,17 @@ def detector_worker():
                 thief_alert = True
                 last_alert_time = now
                 last_reason = reason
+                if now - last_push_time >= PUSH_COOLDOWN_SEC:
+                    last_push_time = now
+                    should_push = True
             elif now - last_alert_time > 3.5:
                 thief_alert = False
                 last_reason = f"watching-humans(f={frame_count})"
+
+        if should_push:
+            threading.Thread(
+                target=send_web_push_all, args=(reason,), daemon=True
+            ).start()
 
 def ensure_worker_running():
     global worker_thread
@@ -394,11 +574,28 @@ def ensure_worker_running():
 
 @app.route("/sw.js")
 def service_worker():
-    return Response(SW_JS, mimetype="application/javascript")
+    return Response(
+        SW_JS,
+        mimetype="application/javascript",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 @app.route("/")
 def index():
-    return render_template_string(HTML_PAGE)
+    return render_template_string(HTML_PAGE, vapid_key=VAPID_PUBLIC_KEY)
+
+@app.route("/subscribe", methods=["POST"])
+def subscribe():
+    sub = request.get_json(silent=True)
+    if not sub or not sub.get("endpoint"):
+        return jsonify({"ok": False}), 400
+    with state_lock:
+        push_subscriptions[:] = [
+            s for s in push_subscriptions if s.get("endpoint") != sub["endpoint"]
+        ]
+        push_subscriptions.append(sub)
+        save_subscriptions(push_subscriptions)
+    return jsonify({"ok": True})
 
 @app.route("/upload", methods=["POST"])
 def upload():
@@ -483,6 +680,7 @@ def state():
                 "last_frame_age": age,
                 "bytes": size,
                 "reason": last_reason,
+                "subs": len(push_subscriptions),
             }
         )
 
