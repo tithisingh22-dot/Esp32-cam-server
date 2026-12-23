@@ -1,12 +1,8 @@
-import os
 import time
 import threading
-import urllib.request
 import cv2
 import numpy as np
 import mediapipe as mp
-from mediapipe.tasks import python as mp_python
-from mediapipe.tasks.python import vision
 from flask import Flask, Response, jsonify, render_template_string, request
 
 app = Flask(__name__)
@@ -30,48 +26,6 @@ flash_on = False
 alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
-
-POSE_MODEL_PATH = "/tmp/pose_landmarker_lite.task"
-POSE_MODEL_URL = (
-    "https://googleapis.com"
-    "pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
-)
-
-FACE_MODEL_PATH = "/tmp/blaze_face_short_range.tflite"
-FACE_MODEL_URL = (
-    "https://googleapis.com"
-    "face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
-)
-
-def download_file_atomic(url, dest_path, min_bytes):
-    if os.path.exists(dest_path) and os.path.getsize(dest_path) >= min_bytes:
-        return
-    tmp_path = f"{dest_path}.part.{os.getpid()}"
-    urllib.request.urlretrieve(url, tmp_path)
-    if os.path.getsize(tmp_path) < min_bytes:
-        raise RuntimeError(f"Downloaded file too small: {dest_path}")
-    os.replace(tmp_path, dest_path)
-
-def create_detectors():
-    download_file_atomic(POSE_MODEL_URL, POSE_MODEL_PATH, 100000)
-    download_file_atomic(FACE_MODEL_URL, FACE_MODEL_PATH, 50000)
-
-    pose_options = vision.PoseLandmarkerOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=POSE_MODEL_PATH),
-        running_mode=vision.RunningMode.IMAGE,
-        num_poses=3,
-        min_pose_detection_confidence=0.55,
-        min_pose_presence_confidence=0.55,
-    )
-    face_options = vision.FaceDetectorOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=FACE_MODEL_PATH),
-        running_mode=vision.RunningMode.IMAGE,
-        min_detection_confidence=0.55,
-    )
-    return (
-        vision.PoseLandmarker.create_from_options(pose_options),
-        vision.FaceDetector.create_from_options(face_options),
-    )
 
 SW_JS = """
 self.addEventListener('notificationclick', function(event) {
@@ -256,39 +210,33 @@ HTML_PAGE = """
 </html>
 """
 
-def extract_human_boxes(pose_result, face_result, w_img, h_img):
+def extract_human_boxes(pose_res, face_res, w_img, h_img):
     boxes = []
 
-    if pose_result and pose_result.pose_landmarks:
-        for landmarks in pose_result.pose_landmarks:
-            visible = [lm for lm in landmarks if getattr(lm, "visibility", 1.0) >= 0.50]
-            if len(visible) < 5:
-                continue
-
+    if pose_res and pose_res.pose_landmarks:
+        visible = [
+            lm for lm in pose_res.pose_landmarks.landmark
+            if getattr(lm, "visibility", 1.0) >= 0.50
+        ]
+        if len(visible) >= 5:
             xs = [lm.x * w_img for lm in visible]
             ys = [lm.y * h_img for lm in visible]
-
             x1 = max(0, int(min(xs) - 18))
             y1 = max(0, int(min(ys) - 34))
             x2 = min(w_img, int(max(xs) + 18))
             y2 = min(h_img, int(max(ys) + 18))
+            if (x2 - x1) >= 24 and (y2 - y1) >= 24:
+                boxes.append((x1, y1, x2 - x1, y2 - y1))
 
-            bw = x2 - x1
-            bh = y2 - y1
-            if bw >= 24 and bh >= 24:
-                boxes.append((x1, y1, bw, bh))
-
-    if not boxes and face_result and face_result.detections:
-        for det in face_result.detections:
-            bb = det.bounding_box
-            x1 = max(0, int(bb.origin_x - 12))
-            y1 = max(0, int(bb.origin_y - 26))
-            x2 = min(w_img, int(bb.origin_x + bb.width + 12))
-            y2 = min(h_img, int(bb.origin_y + bb.height + 12))
-            bw = x2 - x1
-            bh = y2 - y1
-            if bw >= 20 and bh >= 20:
-                boxes.append((x1, y1, bw, bh))
+    if not boxes and face_res and face_res.detections:
+        for det in face_res.detections:
+            rbb = det.location_data.relative_bounding_box
+            x1 = max(0, int(rbb.xmin * w_img - 12))
+            y1 = max(0, int(rbb.ymin * h_img - 28))
+            x2 = min(w_img, int((rbb.xmin + rbb.width) * w_img + 12))
+            y2 = min(h_img, int((rbb.ymin + rbb.height) * h_img + 12))
+            if (x2 - x1) >= 20 and (y2 - y1) >= 20:
+                boxes.append((x1, y1, x2 - x1, y2 - y1))
 
     return boxes
 
@@ -296,15 +244,25 @@ def detector_worker():
     global pending_frame, last_boxes, last_boxes_time
     global thief_alert, last_alert_time, last_reason
 
-    pose_detector = None
-    face_detector = None
     try:
-        pose_detector, face_detector = create_detectors()
+        mp_pose = mp.solutions.pose
+        mp_face = mp.solutions.face_detection
+        pose_detector = mp_pose.Pose(
+            static_image_mode=False,
+            model_complexity=0,
+            min_detection_confidence=0.55,
+            min_tracking_confidence=0.50,
+        )
+        face_detector = mp_face.FaceDetection(
+            model_selection=0,
+            min_detection_confidence=0.55,
+        )
         with state_lock:
             last_reason = "watching-humans"
     except Exception as exc:
         with state_lock:
-            last_reason = f"model-err:{type(exc).__name__}"
+            last_reason = f"init-err:{type(exc).__name__}"
+        return
 
     prev_gray = None
     prev_centers = []
@@ -329,9 +287,6 @@ def detector_worker():
                 last_reason = "off"
             continue
 
-        if pose_detector is None or face_detector is None:
-            continue
-
         arr = np.frombuffer(raw, dtype=np.uint8)
         bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if bgr is None:
@@ -340,10 +295,9 @@ def detector_worker():
         frame_count += 1
         h_img, w_img = bgr.shape[:2]
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-        pose_res = pose_detector.detect(mp_image)
-        face_res = None if pose_res.pose_landmarks else face_detector.detect(mp_image)
+        pose_res = pose_detector.process(rgb)
+        face_res = None if pose_res.pose_landmarks else face_detector.process(rgb)
         boxes = extract_human_boxes(pose_res, face_res, w_img, h_img)
 
         gray = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (11, 11), 0)
@@ -469,7 +423,9 @@ def state():
                 flash_on = bool(data["flash"])
             if "alerts" in data:
                 alerts_enabled = bool(data["alerts"])
-                if not alerts_enabled:
+                if alerts_enabled:
+                    last_reason = "watching-humans"
+                else:
                     thief_alert = False
                     last_boxes = []
                     last_reason = "off"
