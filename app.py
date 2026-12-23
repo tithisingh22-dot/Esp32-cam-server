@@ -5,10 +5,15 @@ import time
 import threading
 import cv2
 import numpy as np
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
 from flask import Flask, Response, jsonify, render_template_string, request
-from pywebpush import webpush, WebPushException
+
+try:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from pywebpush import webpush, WebPushException
+    HAS_WEBPUSH = True
+except Exception:
+    HAS_WEBPUSH = False
 
 app = Flask(__name__)
 app.json.compact = True
@@ -38,14 +43,15 @@ last_alert_time = 0.0
 last_push_time = 0.0
 
 def load_or_create_vapid():
+    if not HAS_WEBPUSH:
+        return None, ""
+    private_key = None
     if os.path.exists(VAPID_PEM_FILE):
         try:
             with open(VAPID_PEM_FILE, "rb") as f:
                 private_key = serialization.load_pem_private_key(f.read(), password=None)
         except Exception:
             private_key = None
-    else:
-        private_key = None
 
     if private_key is None:
         private_key = ec.generate_private_key(ec.SECP256R1())
@@ -90,6 +96,8 @@ def save_subscriptions(subs):
 push_subscriptions = load_subscriptions()
 
 def send_web_push_all(reason_text):
+    if not HAS_WEBPUSH or not VAPID_PRIVATE_PATH:
+        return
     with state_lock:
         subs = list(push_subscriptions)
     if not subs:
@@ -300,14 +308,19 @@ HTML_PAGE = """
       playBeep();
       const btn = document.getElementById('notifyBtn');
 
-      if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
-        btn.textContent = 'Push Not Supported';
+      if (!('Notification' in window) || !('serviceWorker' in navigator)) {
+        btn.textContent = 'Beep: ON';
         return;
       }
 
       const perm = await Notification.requestPermission();
       if (perm !== 'granted') {
-        btn.textContent = 'Permission Blocked';
+        btn.textContent = 'Beep: ON (Notify Blocked)';
+        return;
+      }
+
+      if (!VAPID_PUBLIC_KEY || !('PushManager' in window)) {
+        btn.textContent = 'Beep + Notify: ON';
         return;
       }
 
@@ -327,7 +340,7 @@ HTML_PAGE = """
         });
         btn.textContent = 'Background Alert: ON';
       } catch (e) {
-        btn.textContent = 'Push Error (Retry)';
+        btn.textContent = 'Beep + Notify: ON';
       }
     }
 
@@ -510,7 +523,6 @@ def detector_worker():
         else:
             human_streak = 0
 
-        # Track movement ONLY within 1.0s and overlapping the confirmed human's position
         blurred = cv2.GaussianBlur(gray, (15, 15), 0)
         if (
             not boxes
