@@ -2,7 +2,6 @@ import time
 import threading
 import cv2
 import numpy as np
-import mediapipe as mp
 from flask import Flask, Response, jsonify, render_template_string, request
 
 app = Flask(__name__)
@@ -20,12 +19,28 @@ last_frame_time = 0.0
 
 last_boxes = []
 last_boxes_time = 0.0
-last_reason = "starting"
+last_reason = "waiting-for-frame"
 
 flash_on = False
 alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
+
+face_default = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+)
+face_alt = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
+)
+profile_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_profileface.xml"
+)
+upper_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_upperbody.xml"
+)
+
+hog = cv2.HOGDescriptor()
+hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
 
 SW_JS = """
 self.addEventListener('notificationclick', function(event) {
@@ -210,63 +225,86 @@ HTML_PAGE = """
 </html>
 """
 
-def extract_human_boxes(pose_res, face_res, w_img, h_img):
-    boxes = []
+def detect_human_only(gray, check_hog=True):
+    h, w = gray.shape[:2]
+    scale = 1.0
+    work = gray
+    if w < 320:
+        scale = 320.0 / float(w)
+        work = cv2.resize(gray, (320, int(h * scale)), interpolation=cv2.INTER_LINEAR)
 
-    if pose_res and pose_res.pose_landmarks:
-        visible = [
-            lm for lm in pose_res.pose_landmarks.landmark
-            if getattr(lm, "visibility", 1.0) >= 0.50
-        ]
-        if len(visible) >= 5:
-            xs = [lm.x * w_img for lm in visible]
-            ys = [lm.y * h_img for lm in visible]
-            x1 = max(0, int(min(xs) - 18))
-            y1 = max(0, int(min(ys) - 34))
-            x2 = min(w_img, int(max(xs) + 18))
-            y2 = min(h_img, int(max(ys) + 18))
-            if (x2 - x1) >= 24 and (y2 - y1) >= 24:
-                boxes.append((x1, y1, x2 - x1, y2 - y1))
+    eq = cv2.equalizeHist(work)
+    wh, ww = eq.shape[:2]
 
-    if not boxes and face_res and face_res.detections:
-        for det in face_res.detections:
-            rbb = det.location_data.relative_bounding_box
-            x1 = max(0, int(rbb.xmin * w_img - 12))
-            y1 = max(0, int(rbb.ymin * h_img - 28))
-            x2 = min(w_img, int((rbb.xmin + rbb.width) * w_img + 12))
-            y2 = min(h_img, int((rbb.ymin + rbb.height) * h_img + 12))
-            if (x2 - x1) >= 20 and (y2 - y1) >= 20:
-                boxes.append((x1, y1, x2 - x1, y2 - y1))
+    # 1. Frontal face, side profile & upper body (strict minNeighbors ignores curtain folds)
+    for cascade, min_n, min_sz, label in (
+        (face_default, 5, (28, 28), "human-face"),
+        (face_alt, 5, (28, 28), "human-face"),
+        (profile_cascade, 5, (28, 28), "human-profile"),
+        (upper_cascade, 6, (52, 52), "human-upper-body"),
+    ):
+        if cascade.empty():
+            continue
+        hits = cascade.detectMultiScale(
+            eq, scaleFactor=1.1, minNeighbors=min_n, minSize=min_sz
+        )
+        if len(hits) > 0:
+            boxes = []
+            for (x, y, bw, bh) in hits:
+                # Expand top of box slightly so head & hair are framed inside
+                x1 = max(0, int((x - 6) / scale))
+                y1 = max(0, int((y - 16) / scale))
+                w1 = min(w - x1, int((bw + 12) / scale))
+                h1 = min(h - y1, int((bh + 22) / scale))
+                boxes.append((x1, y1, w1, h1))
+            return boxes, label
 
-    return boxes
+    # 2. Flipped side-profile face
+    flipped = cv2.flip(eq, 1)
+    if not profile_cascade.empty():
+        hits = profile_cascade.detectMultiScale(
+            flipped, scaleFactor=1.1, minNeighbors=5, minSize=(28, 28)
+        )
+        if len(hits) > 0:
+            boxes = []
+            for (x, y, bw, bh) in hits:
+                fx = ww - x - bw
+                x1 = max(0, int((fx - 6) / scale))
+                y1 = max(0, int((y - 16) / scale))
+                w1 = min(w - x1, int((bw + 12) / scale))
+                h1 = min(h - y1, int((bh + 22) / scale))
+                boxes.append((x1, y1, w1, h1))
+            return boxes, "human-profile"
+
+    # 3. Full-body pedestrian detector (HOG)
+    if check_hog:
+        hog_scale = 240.0 / float(w)
+        small = cv2.resize(gray, (240, max(120, int(h * hog_scale))))
+        rects, weights = hog.detectMultiScale(
+            small, winStride=(16, 16), padding=(8, 8), scale=1.08
+        )
+        boxes = []
+        for (x, y, bw, bh), weight in zip(rects, weights):
+            if float(weight) >= 0.50:
+                boxes.append((
+                    int(x / hog_scale),
+                    int(y / hog_scale),
+                    int(bw / hog_scale),
+                    int(bh / hog_scale),
+                ))
+        if boxes:
+            return boxes, "human-body"
+
+    return [], ""
 
 def detector_worker():
     global pending_frame, last_boxes, last_boxes_time
     global thief_alert, last_alert_time, last_reason
 
-    try:
-        mp_pose = mp.solutions.pose
-        mp_face = mp.solutions.face_detection
-        pose_detector = mp_pose.Pose(
-            static_image_mode=False,
-            model_complexity=0,
-            min_detection_confidence=0.55,
-            min_tracking_confidence=0.50,
-        )
-        face_detector = mp_face.FaceDetection(
-            model_selection=0,
-            min_detection_confidence=0.55,
-        )
-        with state_lock:
-            last_reason = "watching-humans"
-    except Exception as exc:
-        with state_lock:
-            last_reason = f"init-err:{type(exc).__name__}"
-        return
-
-    prev_gray = None
-    prev_centers = []
+    prev_blurred = None
     frame_count = 0
+    human_streak = 0
+    last_human_seen = 0.0
 
     while True:
         work_event.wait()
@@ -281,61 +319,67 @@ def detector_worker():
         with state_lock:
             run_alerts = alerts_enabled
         if not run_alerts:
-            prev_gray = None
-            prev_centers = []
+            prev_blurred = None
+            human_streak = 0
             with state_lock:
                 last_reason = "off"
             continue
 
         arr = np.frombuffer(raw, dtype=np.uint8)
-        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if bgr is None:
+        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+        if gray is None:
             continue
 
         frame_count += 1
-        h_img, w_img = bgr.shape[:2]
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-
-        pose_res = pose_detector.process(rgb)
-        face_res = None if pose_res.pose_landmarks else face_detector.process(rgb)
-        boxes = extract_human_boxes(pose_res, face_res, w_img, h_img)
-
-        gray = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (11, 11), 0)
-        reason = ""
-
-        if boxes:
-            centers = [(x + w // 2, y + h // 2) for (x, y, w, h) in boxes]
-            moved = False
-
-            if prev_centers and len(centers) == len(prev_centers):
-                for (cx1, cy1), (cx2, cy2) in zip(centers, prev_centers):
-                    if abs(cx1 - cx2) + abs(cy1 - cy2) >= 8:
-                        moved = True
-                        break
-
-            if not moved and prev_gray is not None and prev_gray.shape == gray.shape:
-                for (x, y, w, h) in boxes:
-                    roi_diff = cv2.absdiff(prev_gray[y:y+h, x:x+w], gray[y:y+h, x:x+w])
-                    if float(np.mean(roi_diff)) > 7.5:
-                        moved = True
-                        break
-
-            prev_centers = centers
-            reason = "human-movement" if moved else "human-head-body"
-        else:
-            prev_centers = []
-
-        prev_gray = gray
+        h_img, w_img = gray.shape[:2]
         now = time.time()
 
+        # Step 1: Detect actual human (face, profile, upper body, or full body)
+        boxes, reason = detect_human_only(gray, check_hog=(frame_count % 3 == 1))
+
+        if boxes:
+            human_streak += 1
+            last_human_seen = now
+        else:
+            human_streak = 0
+
+        # Step 2: Track human movement ONLY while a human was recently seen (within 2.5s)
+        blurred = cv2.GaussianBlur(gray, (15, 15), 0)
+        if (
+            not boxes
+            and (now - last_human_seen <= 2.5)
+            and prev_blurred is not None
+            and prev_blurred.shape == blurred.shape
+        ):
+            diff = cv2.absdiff(prev_blurred, blurred)
+            _, thresh = cv2.threshold(diff, 25, 255, cv2.THRESH_BINARY)
+            changed_ratio = float(np.count_nonzero(thresh)) / float(h_img * w_img)
+            if 0.02 <= changed_ratio <= 0.85:
+                thresh = cv2.dilate(thresh, None, iterations=2)
+                contours, _ = cv2.findContours(
+                    thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                frame_area = float(h_img * w_img)
+                for c in contours:
+                    if cv2.contourArea(c) < frame_area * 0.025:
+                        continue
+                    x, y, w, h = cv2.boundingRect(c)
+                    aspect = float(h) / float(max(1, w))
+                    if 0.45 <= aspect <= 3.2:
+                        boxes.append((int(x), int(y), int(w), int(h)))
+                if boxes:
+                    reason = "human-movement"
+
+        prev_blurred = blurred
+
         with state_lock:
-            if boxes:
+            if human_streak >= 2 or reason == "human-movement":
                 last_boxes = boxes
                 last_boxes_time = now
                 thief_alert = True
                 last_alert_time = now
                 last_reason = reason
-            elif now - last_alert_time > 3.0:
+            elif now - last_alert_time > 3.5:
                 thief_alert = False
                 last_reason = f"watching-humans(f={frame_count})"
 
@@ -423,9 +467,7 @@ def state():
                 flash_on = bool(data["flash"])
             if "alerts" in data:
                 alerts_enabled = bool(data["alerts"])
-                if alerts_enabled:
-                    last_reason = "watching-humans"
-                else:
+                if not alerts_enabled:
                     thief_alert = False
                     last_boxes = []
                     last_reason = "off"
