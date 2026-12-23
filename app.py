@@ -1,7 +1,12 @@
+import os
 import time
 import threading
+import urllib.request
 import cv2
 import numpy as np
+import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
 from flask import Flask, Response, jsonify, render_template_string, request
 
 app = Flask(__name__)
@@ -19,28 +24,33 @@ last_frame_time = 0.0
 
 last_boxes = []
 last_boxes_time = 0.0
-last_reason = "waiting-for-frame"
+last_reason = "starting"
 
 flash_on = False
 alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
 
-face_default = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-)
-face_alt = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_alt2.xml"
-)
-profile_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_profileface.xml"
-)
-upper_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_upperbody.xml"
+POSE_MODEL_PATH = "/tmp/pose_landmarker_lite.task"
+POSE_MODEL_URL = (
+    "https://googleapis.com"
+    "pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
 )
 
-hog = cv2.HOGDescriptor()
-hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+def ensure_pose_model():
+    if not os.path.exists(POSE_MODEL_PATH) or os.path.getsize(POSE_MODEL_PATH) < 100000:
+        urllib.request.urlretrieve(POSE_MODEL_URL, POSE_MODEL_PATH)
+
+def create_pose_landmarker():
+    ensure_pose_model()
+    options = vision.PoseLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=POSE_MODEL_PATH),
+        running_mode=vision.RunningMode.IMAGE,
+        num_poses=3,
+        min_pose_detection_confidence=0.55,
+        min_pose_presence_confidence=0.55,
+    )
+    return vision.PoseLandmarker.create_from_options(options)
 
 SW_JS = """
 self.addEventListener('notificationclick', function(event) {
@@ -225,99 +235,47 @@ HTML_PAGE = """
 </html>
 """
 
+def extract_human_boxes(pose_result, w_img, h_img):
+    boxes = []
+    if not pose_result or not pose_result.pose_landmarks:
+        return boxes
 
-def detect_face_or_body(gray, check_hog=False):
-    h, w = gray.shape[:2]
-    scale = 1.0
-    work = gray
-    if w < 320:
-        scale = 320.0 / float(w)
-        work = cv2.resize(gray, (320, int(h * scale)), interpolation=cv2.INTER_LINEAR)
-
-    eq = cv2.equalizeHist(work)
-    wh, ww = eq.shape[:2]
-
-    # 1. Frontal & profile face + upper body (upright)
-    for cascade, min_sz, label in (
-        (face_default, (22, 22), "face"),
-        (face_alt, (22, 22), "face"),
-        (profile_cascade, (22, 22), "profile"),
-        (upper_cascade, (38, 38), "upper-body"),
-    ):
-        if cascade.empty():
+    for landmarks in pose_result.pose_landmarks:
+        visible = [lm for lm in landmarks if getattr(lm, "visibility", 1.0) >= 0.45]
+        # Require at least 4 genuine human body/head landmarks (blocks curtains/objects)
+        if len(visible) < 4:
             continue
-        hits = cascade.detectMultiScale(eq, scaleFactor=1.08, minNeighbors=2, minSize=min_sz)
-        if len(hits) > 0:
-            return [
-                (int(x / scale), int(y / scale), int(bw / scale), int(bh / scale))
-                for (x, y, bw, bh) in hits
-            ], label
 
-    # 2. Check flipped image for left/right profile faces
-    flipped = cv2.flip(eq, 1)
-    if not profile_cascade.empty():
-        hits = profile_cascade.detectMultiScale(
-            flipped, scaleFactor=1.1, minNeighbors=2, minSize=(22, 22)
-        )
-        if len(hits) > 0:
-            return [
-                (
-                    int((ww - x - bw) / scale),
-                    int(y / scale),
-                    int(bw / scale),
-                    int(bh / scale),
-                )
-                for (x, y, bw, bh) in hits
-            ], "profile"
+        xs = [lm.x * w_img for lm in visible]
+        ys = [lm.y * h_img for lm in visible]
 
-    # 3. Check 90/270-degree rotated views in case ESP32-CAM is mounted sideways
-    for rot_code, map_fn in (
-        (cv2.ROTATE_90_CLOCKWISE, lambda x, y, bw, bh: (y, wh - x - bw, bh, bw)),
-        (cv2.ROTATE_90_COUNTERCLOCKWISE, lambda x, y, bw, bh: (ww - y - bh, x, bh, bw)),
-    ):
-        rot = cv2.rotate(eq, rot_code)
-        hits = face_default.detectMultiScale(
-            rot, scaleFactor=1.12, minNeighbors=2, minSize=(24, 24)
-        )
-        if len(hits) > 0:
-            out = []
-            for (x, y, bw, bh) in hits:
-                ox, oy, obw, obh = map_fn(x, y, bw, bh)
-                out.append((
-                    max(0, int(ox / scale)),
-                    max(0, int(oy / scale)),
-                    int(obw / scale),
-                    int(obh / scale),
-                ))
-            return out, "face-rot"
+        x1 = max(0, int(min(xs) - 18))
+        # Extend top margin by 32px above eyes/ears so head & hair are inside the box
+        y1 = max(0, int(min(ys) - 32))
+        x2 = min(w_img, int(max(xs) + 18))
+        y2 = min(h_img, int(max(ys) + 18))
 
-    # 4. Full-body HOG check (runs periodically so CPU stays fast)
-    if check_hog:
-        hog_scale = 240.0 / float(w)
-        small = cv2.resize(gray, (240, max(120, int(h * hog_scale))))
-        rects, weights = hog.detectMultiScale(
-            small, winStride=(16, 16), padding=(8, 8), scale=1.08
-        )
-        boxes = []
-        for (x, y, bw, bh), weight in zip(rects, weights):
-            if float(weight) >= 0.30:
-                boxes.append((
-                    int(x / hog_scale),
-                    int(y / hog_scale),
-                    int(bw / hog_scale),
-                    int(bh / hog_scale),
-                ))
-        if boxes:
-            return boxes, "body"
-
-    return [], ""
-
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw >= 24 and bh >= 24:
+            boxes.append((x1, y1, bw, bh))
+    return boxes
 
 def detector_worker():
     global pending_frame, last_boxes, last_boxes_time
     global thief_alert, last_alert_time, last_reason
 
-    bg_model = None
+    landmarker = None
+    try:
+        landmarker = create_pose_landmarker()
+        with state_lock:
+            last_reason = "watching-humans"
+    except Exception as exc:
+        with state_lock:
+            last_reason = f"pose-err:{type(exc).__name__}"
+
+    prev_gray = None
+    prev_centers = []
     frame_count = 0
 
     while True:
@@ -333,59 +291,57 @@ def detector_worker():
         with state_lock:
             run_alerts = alerts_enabled
         if not run_alerts:
-            bg_model = None
+            prev_gray = None
+            prev_centers = []
             with state_lock:
                 last_reason = "off"
             continue
 
+        if landmarker is None:
+            continue
+
         arr = np.frombuffer(raw, dtype=np.uint8)
-        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
-        if gray is None:
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None:
             continue
 
         frame_count += 1
-        h_img, w_img = gray.shape[:2]
-        boxes = []
+        h_img, w_img = bgr.shape[:2]
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+        result = landmarker.detect(mp_image)
+        boxes = extract_human_boxes(result, w_img, h_img)
+
+        gray = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (11, 11), 0)
         reason = ""
 
-        # 1. Check face / upper-body / full-body every 2nd frame (~5-8ms)
-        if frame_count % 2 == 1:
-            boxes, reason = detect_face_or_body(gray, check_hog=(frame_count % 6 == 1))
+        if boxes:
+            # Check if the detected human is moving (landmark shift or pixel change inside human box)
+            centers = [(x + w // 2, y + h // 2) for (x, y, w, h) in boxes]
+            moved = False
 
-        # 2. Check human movement on every frame (< 2ms)
-        blurred = cv2.GaussianBlur(gray, (13, 13), 0)
-        changed_ratio = 0.0
+            if prev_centers and len(centers) == len(prev_centers):
+                for (cx1, cy1), (cx2, cy2) in zip(centers, prev_centers):
+                    if abs(cx1 - cx2) + abs(cy1 - cy2) >= 8:
+                        moved = True
+                        break
 
-        if bg_model is None or bg_model.shape != blurred.shape:
-            bg_model = blurred.astype("float32")
+            if not moved and prev_gray is not None and prev_gray.shape == gray.shape:
+                for (x, y, w, h) in boxes:
+                    roi_diff = cv2.absdiff(prev_gray[y:y+h, x:x+w], gray[y:y+h, x:x+w])
+                    if float(np.mean(roi_diff)) > 7.5:
+                        moved = True
+                        break
+
+            prev_centers = centers
+            reason = "human-movement" if moved else "human-body-head"
         else:
-            bg_uint8 = cv2.convertScaleAbs(bg_model)
-            diff = cv2.absdiff(blurred, bg_uint8)
-            _, thresh = cv2.threshold(diff, 15, 255, cv2.THRESH_BINARY)
-            changed_ratio = float(np.count_nonzero(thresh)) / float(h_img * w_img)
-            brightness_jump = abs(float(np.mean(blurred)) - float(np.mean(bg_uint8)))
+            prev_centers = []
 
-            if changed_ratio > 0.92 and brightness_jump > 35.0:
-                bg_model = blurred.astype("float32")
-            else:
-                if not boxes and 0.005 <= changed_ratio <= 0.92:
-                    thresh = cv2.dilate(thresh, None, iterations=3)
-                    contours, _ = cv2.findContours(
-                        thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-                    )
-                    frame_area = float(h_img * w_img)
-                    for c in contours:
-                        if cv2.contourArea(c) < frame_area * 0.006:
-                            continue
-                        x, y, w, h = cv2.boundingRect(c)
-                        boxes.append((int(x), int(y), int(w), int(h)))
-                    if boxes:
-                        reason = f"motion({changed_ratio*100:.1f}%)"
-
-                if not boxes and changed_ratio < 0.015:
-                    cv2.accumulateWeighted(blurred, bg_model, 0.05)
-
+        prev_gray = gray
         now = time.time()
+
         with state_lock:
             if boxes:
                 last_boxes = boxes
@@ -393,10 +349,9 @@ def detector_worker():
                 thief_alert = True
                 last_alert_time = now
                 last_reason = reason
-            elif now - last_alert_time > 4.0:
+            elif now - last_alert_time > 3.0:
                 thief_alert = False
-                last_reason = f"watching(f={frame_count},m={changed_ratio*100:.1f}%)"
-
+                last_reason = f"watching-humans(f={frame_count})"
 
 def ensure_worker_running():
     global worker_thread
@@ -407,16 +362,13 @@ def ensure_worker_running():
             worker_thread = threading.Thread(target=detector_worker, daemon=True)
             worker_thread.start()
 
-
 @app.route("/sw.js")
 def service_worker():
     return Response(SW_JS, mimetype="application/javascript")
 
-
 @app.route("/")
 def index():
     return render_template_string(HTML_PAGE)
-
 
 @app.route("/upload", methods=["POST"])
 def upload():
@@ -463,7 +415,6 @@ def upload():
 
     return ("1" if current_flash else "0"), 200
 
-
 @app.route("/latest.jpg")
 def latest_jpg():
     with frame_lock:
@@ -475,7 +426,6 @@ def latest_jpg():
         mimetype="image/jpeg",
         headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
     )
-
 
 @app.route("/state", methods=["GET", "POST"])
 def state():
@@ -505,7 +455,6 @@ def state():
                 "reason": last_reason,
             }
         )
-
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
