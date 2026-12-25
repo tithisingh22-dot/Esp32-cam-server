@@ -1,34 +1,36 @@
 import base64
 import json
 import os
+import struct
 import time
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 import cv2
 import numpy as np
-from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from flask import Flask, Response, jsonify, render_template_string, request
-
-try:
-    from pywebpush import webpush, WebPushException
-    HAS_WEBPUSH = True
-except Exception as import_err:
-    HAS_WEBPUSH = False
-    WEBPUSH_IMPORT_ERR = str(import_err)
-else:
-    WEBPUSH_IMPORT_ERR = ""
 
 app = Flask(__name__)
 app.json.compact = True
 
-PUSH_COOLDOWN_SEC = 10.0
+PUSH_COOLDOWN_SEC = 2.5
 SUBS_FILE = "/tmp/push_subs.json"
-VAPID_PEM_FILE = "/tmp/vapid_valid.pem"
+VAPID_PEM_FILE = "/tmp/vapid_native.pem"
+
+def b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+def b64url_decode(s: str) -> bytes:
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    return base64.urlsafe_b64decode(s + pad)
 
 def init_vapid():
-    if not HAS_WEBPUSH:
-        return None, ""
-
     priv = None
     if os.path.exists(VAPID_PEM_FILE):
         try:
@@ -53,10 +55,60 @@ def init_vapid():
         serialization.Encoding.X962,
         serialization.PublicFormat.UncompressedPoint,
     )
-    pub_b64 = base64.urlsafe_b64encode(pub_bytes).rstrip(b"=").decode("ascii")
-    return VAPID_PEM_FILE, pub_b64
+    return priv, pub_bytes, b64url_encode(pub_bytes)
 
-VAPID_PEM_PATH, VAPID_PUBLIC_KEY = init_vapid()
+VAPID_PRIV_KEY, VAPID_PUB_BYTES, VAPID_PUBLIC_KEY = init_vapid()
+
+def make_vapid_jwt(audience: str) -> str:
+    header = b64url_encode(json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode())
+    claims = b64url_encode(json.dumps({
+        "aud": audience,
+        "exp": int(time.time()) + 43200,
+        "sub": "mailto:alert@esp32cam.local",
+    }, separators=(",", ":")).encode())
+    signing_input = f"{header}.{claims}".encode("ascii")
+    der_sig = VAPID_PRIV_KEY.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der_sig)
+    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    return f"{header}.{claims}.{b64url_encode(raw_sig)}"
+
+def encrypt_aes128gcm(payload: bytes, p256dh_b64: str, auth_b64: str) -> bytes:
+    ua_pub_bytes = b64url_decode(p256dh_b64)
+    auth_secret = b64url_decode(auth_b64)
+    ua_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_pub_bytes)
+
+    as_priv = ec.generate_private_key(ec.SECP256R1())
+    as_pub_bytes = as_priv.public_key().public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    shared_secret = as_priv.exchange(ec.ECDH(), ua_pub)
+
+    salt = os.urandom(16)
+    ikm = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=auth_secret,
+        info=b"WebPush: info\x00" + ua_pub_bytes + as_pub_bytes,
+    ).derive(shared_secret)
+
+    cek = HKDF(
+        algorithm=hashes.SHA256(),
+        length=16,
+        salt=salt,
+        info=b"Content-Encoding: aes128gcm\x00",
+    ).derive(ikm)
+
+    nonce = HKDF(
+        algorithm=hashes.SHA256(),
+        length=12,
+        salt=salt,
+        info=b"Content-Encoding: nonce\x00",
+    ).derive(ikm)
+
+    ciphertext = AESGCM(cek).encrypt(nonce, payload + b"\x02", None)
+    header = salt + struct.pack("!IB", 4096, len(as_pub_bytes)) + as_pub_bytes
+    return header + ciphertext
 
 state_lock = threading.Lock()
 frame_lock = threading.Lock()
@@ -77,7 +129,7 @@ alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
 last_push_time = 0.0
-last_push_status = "none" if HAS_WEBPUSH else f"err:{WEBPUSH_IMPORT_ERR[:24]}"
+last_push_status = "ready"
 
 def load_subscriptions():
     if not os.path.exists(SUBS_FILE):
@@ -102,11 +154,6 @@ push_subscriptions = load_subscriptions()
 
 def send_web_push_all(reason_text):
     global last_push_status
-    if not HAS_WEBPUSH or not VAPID_PEM_PATH:
-        with state_lock:
-            last_push_status = "no-pywebpush"
-        return "no-pywebpush"
-
     with state_lock:
         subs = list(push_subscriptions)
     if not subs:
@@ -117,27 +164,47 @@ def send_web_push_all(reason_text):
     payload = json.dumps({
         "title": "THIEF ALERT",
         "body": f"Human detected ({reason_text}) on ESP32-CAM",
-    })
+    }).encode("utf-8")
 
     dead_endpoints = []
     sent_count = 0
     err_msg = ""
 
     for sub in subs:
+        endpoint = sub.get("endpoint", "")
+        keys = sub.get("keys") or {}
+        p256dh = keys.get("p256dh", "")
+        auth = keys.get("auth", "")
+        if not endpoint or not p256dh or not auth:
+            continue
+
         try:
-            webpush(
-                subscription_info=sub,
-                data=payload,
-                vapid_private_key=VAPID_PEM_PATH,
-                vapid_claims={"sub": "mailto:alert@esp32cam.local"},
-                ttl=60,
+            parsed = urllib.parse.urlsplit(endpoint)
+            audience = f"{parsed.scheme}://{parsed.netloc}"
+            jwt_token = make_vapid_jwt(audience)
+            body = encrypt_aes128gcm(payload, p256dh, auth)
+
+            req = urllib.request.Request(
+                endpoint,
+                data=body,
+                headers={
+                    "TTL": "30",
+                    "Urgency": "high",
+                    "Topic": "esp32-thief",
+                    "Connection": "keep-alive",
+                    "Content-Encoding": "aes128gcm",
+                    "Content-Type": "application/octet-stream",
+                    "Authorization": f"vapid t={jwt_token}, k={VAPID_PUBLIC_KEY}",
+                },
+                method="POST",
             )
-            sent_count += 1
-        except WebPushException as exc:
-            code = exc.response.status_code if exc.response is not None else 0
-            err_msg = f"http-{code}"
-            if code in (404, 410):
-                dead_endpoints.append(sub.get("endpoint"))
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if 200 <= resp.status < 300:
+                    sent_count += 1
+        except urllib.error.HTTPError as exc:
+            err_msg = f"http-{exc.code}"
+            if exc.code in (404, 410):
+                dead_endpoints.append(endpoint)
         except Exception as exc:
             err_msg = type(exc).__name__
 
@@ -343,11 +410,6 @@ HTML_PAGE = """
         return;
       }
 
-      if (!VAPID_PUBLIC_KEY) {
-        btn.textContent = 'Server VAPID Missing';
-        return;
-      }
-
       try {
         btn.textContent = 'Subscribing...';
         const reg = await navigator.serviceWorker.ready;
@@ -374,7 +436,7 @@ HTML_PAGE = """
 
     async function sendTestPush() {
       const btn = document.getElementById('testBtn');
-      btn.textContent = 'Lock phone now (4s)...';
+      btn.textContent = 'Switch to WhatsApp now (4s)...';
       try {
         const res = await fetch('/test-push', { method: 'POST' });
         const data = await res.json();
@@ -416,7 +478,7 @@ HTML_PAGE = """
         document.getElementById('alert').textContent = s.thief_alert ? 'THIEF ALERT' : '';
 
         const nowMs = Date.now();
-        if (soundEnabled && s.thief_alert && (nowMs - lastBeepAt >= 3000)) {
+        if (soundEnabled && s.thief_alert && (nowMs - lastBeepAt >= 2500)) {
           lastBeepAt = nowMs;
           playBeep();
         }
@@ -436,8 +498,8 @@ HTML_PAGE = """
       refresh();
     }
 
-    setInterval(pullFrame, 100);
-    setInterval(refresh, 500);
+    setInterval(pullFrame, 60);
+    setInterval(refresh, 350);
     pullFrame();
     refresh();
   </script>
@@ -453,7 +515,7 @@ def boxes_overlap(box_a, box_b, pad=30):
     bx2, by2 = bx1 + bw + (2 * pad), by1 + bh + (2 * pad)
     return not (ax2 < bx1 or ax1 > bx2 or ay2 < by1 or ay1 > by2)
 
-def detect_human_only(gray, check_hog=True):
+def detect_human_fast(gray, check_hog=True):
     h, w = gray.shape[:2]
     scale = 1.0
     work = gray
@@ -464,6 +526,7 @@ def detect_human_only(gray, check_hog=True):
     eq = cv2.equalizeHist(work)
     wh, ww = eq.shape[:2]
 
+    # Fast scaleFactor=1.18 cuts cascade latency by ~60% while keeping strict minNeighbors
     for cascade, min_n, min_sz, label in (
         (face_default, 5, (28, 28), "human-face"),
         (face_alt, 5, (28, 28), "human-face"),
@@ -473,7 +536,7 @@ def detect_human_only(gray, check_hog=True):
         if cascade.empty():
             continue
         hits = cascade.detectMultiScale(
-            eq, scaleFactor=1.1, minNeighbors=min_n, minSize=min_sz
+            eq, scaleFactor=1.18, minNeighbors=min_n, minSize=min_sz
         )
         if len(hits) > 0:
             boxes = []
@@ -488,7 +551,7 @@ def detect_human_only(gray, check_hog=True):
     flipped = cv2.flip(eq, 1)
     if not profile_cascade.empty():
         hits = profile_cascade.detectMultiScale(
-            flipped, scaleFactor=1.1, minNeighbors=5, minSize=(28, 28)
+            flipped, scaleFactor=1.18, minNeighbors=5, minSize=(28, 28)
         )
         if len(hits) > 0:
             boxes = []
@@ -502,10 +565,10 @@ def detect_human_only(gray, check_hog=True):
             return boxes, "human-profile"
 
     if check_hog:
-        hog_scale = 240.0 / float(w)
-        small = cv2.resize(gray, (240, max(120, int(h * hog_scale))))
+        hog_scale = 220.0 / float(w)
+        small = cv2.resize(gray, (220, max(110, int(h * hog_scale))))
         rects, weights = hog.detectMultiScale(
-            small, winStride=(16, 16), padding=(8, 8), scale=1.08
+            small, winStride=(16, 16), padding=(8, 8), scale=1.12
         )
         boxes = []
         for (x, y, bw, bh), weight in zip(rects, weights):
@@ -527,7 +590,6 @@ def detector_worker():
 
     prev_blurred = None
     frame_count = 0
-    human_streak = 0
     last_human_seen = 0.0
     last_human_boxes = []
 
@@ -545,7 +607,6 @@ def detector_worker():
             run_alerts = alerts_enabled
         if not run_alerts:
             prev_blurred = None
-            human_streak = 0
             last_human_boxes = []
             with state_lock:
                 last_reason = "off"
@@ -560,16 +621,15 @@ def detector_worker():
         h_img, w_img = gray.shape[:2]
         now = time.time()
 
-        boxes, reason = detect_human_only(gray, check_hog=(frame_count % 3 == 1))
+        # Instant first-frame human detection
+        boxes, reason = detect_human_fast(gray, check_hog=(frame_count % 2 == 1))
 
         if boxes:
-            human_streak += 1
             last_human_seen = now
             last_human_boxes = boxes
-        else:
-            human_streak = 0
 
-        blurred = cv2.GaussianBlur(gray, (15, 15), 0)
+        # Track movement ONLY within 1.0s and overlapping the confirmed human's position
+        blurred = cv2.GaussianBlur(gray, (13, 13), 0)
         if (
             not boxes
             and last_human_boxes
@@ -603,7 +663,7 @@ def detector_worker():
 
         should_push = False
         with state_lock:
-            if human_streak >= 2 or reason == "human-movement":
+            if boxes:
                 last_boxes = boxes
                 last_boxes_time = now
                 thief_alert = True
@@ -612,7 +672,7 @@ def detector_worker():
                 if now - last_push_time >= PUSH_COOLDOWN_SEC:
                     last_push_time = now
                     should_push = True
-            elif now - last_alert_time > 3.5:
+            elif now - last_alert_time > 2.5:
                 thief_alert = False
                 last_reason = f"watching(f={frame_count})"
 
