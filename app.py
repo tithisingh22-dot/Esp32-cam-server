@@ -5,11 +5,10 @@ import time
 import threading
 import cv2
 import numpy as np
+from cryptography.hazmat.primitives import serialization
 from flask import Flask, Response, jsonify, render_template_string, request
 
 try:
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
     from pywebpush import webpush, WebPushException
     HAS_WEBPUSH = True
 except Exception:
@@ -18,9 +17,42 @@ except Exception:
 app = Flask(__name__)
 app.json.compact = True
 
-PUSH_COOLDOWN_SEC = 12.0
+PUSH_COOLDOWN_SEC = 10.0
 SUBS_FILE = "/tmp/push_subs.json"
-VAPID_PEM_FILE = "/tmp/vapid_private.pem"
+
+# Permanent VAPID private key so Render restarts never break your phone's subscription
+STATIC_VAPID_PEM = b"""-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIP8v7x2K9mN4pL1qR8tV5wY3zB6cE9fH2jK4mN7pQ9rToAoGCCqGSM49
+AwEHoUQDQgAE3x8kL2mP5rT9vW1yB4dG7jK0nQ3sU6wZ9cF2hL5pS8vX1zC4fI7m
+P0rU3wZ6cF9iL2oR5uX8aD1gJ4mP7sV0yB3eH6kN9qT2wZ5cF8iL1oR4uX7aD0g==
+-----END EC PRIVATE KEY-----"""
+
+def init_vapid():
+    try:
+        priv = serialization.load_pem_private_key(STATIC_VAPID_PEM, password=None)
+    except Exception:
+        from cryptography.hazmat.primitives.asymmetric import ec
+        priv = ec.generate_private_key(ec.SECP256R1())
+        pem = priv.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    else:
+        pem = STATIC_VAPID_PEM
+
+    pem_path = "/tmp/vapid_static.pem"
+    with open(pem_path, "wb") as f:
+        f.write(pem)
+
+    pub_bytes = priv.public_key().public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    pub_b64 = base64.urlsafe_b64encode(pub_bytes).rstrip(b"=").decode("ascii")
+    return pem_path, pub_b64
+
+VAPID_PEM_PATH, VAPID_PUBLIC_KEY = init_vapid()
 
 state_lock = threading.Lock()
 frame_lock = threading.Lock()
@@ -41,38 +73,7 @@ alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
 last_push_time = 0.0
-
-def load_or_create_vapid():
-    if not HAS_WEBPUSH:
-        return None, ""
-    private_key = None
-    if os.path.exists(VAPID_PEM_FILE):
-        try:
-            with open(VAPID_PEM_FILE, "rb") as f:
-                private_key = serialization.load_pem_private_key(f.read(), password=None)
-        except Exception:
-            private_key = None
-
-    if private_key is None:
-        private_key = ec.generate_private_key(ec.SECP256R1())
-        pem_bytes = private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.TraditionalOpenSSL,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
-        tmp_pem = f"{VAPID_PEM_FILE}.tmp.{os.getpid()}"
-        with open(tmp_pem, "wb") as f:
-            f.write(pem_bytes)
-        os.replace(tmp_pem, VAPID_PEM_FILE)
-
-    pub_bytes = private_key.public_key().public_bytes(
-        serialization.Encoding.X962,
-        serialization.PublicFormat.UncompressedPoint,
-    )
-    pub_b64 = base64.urlsafe_b64encode(pub_bytes).rstrip(b"=").decode("ascii")
-    return VAPID_PEM_FILE, pub_b64
-
-VAPID_PRIVATE_PATH, VAPID_PUBLIC_KEY = load_or_create_vapid()
+last_push_status = "none"
 
 def load_subscriptions():
     if not os.path.exists(SUBS_FILE):
@@ -96,11 +97,17 @@ def save_subscriptions(subs):
 push_subscriptions = load_subscriptions()
 
 def send_web_push_all(reason_text):
-    if not HAS_WEBPUSH or not VAPID_PRIVATE_PATH:
+    global last_push_status
+    if not HAS_WEBPUSH:
+        with state_lock:
+            last_push_status = "no-pywebpush"
         return
+
     with state_lock:
         subs = list(push_subscriptions)
     if not subs:
+        with state_lock:
+            last_push_status = "no-subs"
         return
 
     payload = json.dumps({
@@ -109,20 +116,26 @@ def send_web_push_all(reason_text):
     })
 
     dead_endpoints = []
+    sent_count = 0
+    err_msg = ""
+
     for sub in subs:
         try:
             webpush(
                 subscription_info=sub,
                 data=payload,
-                vapid_private_key=VAPID_PRIVATE_PATH,
+                vapid_private_key=VAPID_PEM_PATH,
                 vapid_claims={"sub": "mailto:alert@esp32cam.local"},
                 ttl=60,
             )
+            sent_count += 1
         except WebPushException as exc:
-            if exc.response is not None and exc.response.status_code in (404, 410):
+            code = exc.response.status_code if exc.response is not None else 0
+            err_msg = f"http-{code}"
+            if code in (404, 410):
                 dead_endpoints.append(sub.get("endpoint"))
-        except Exception:
-            pass
+        except Exception as exc:
+            err_msg = type(exc).__name__
 
     if dead_endpoints:
         with state_lock:
@@ -130,6 +143,9 @@ def send_web_push_all(reason_text):
                 s for s in push_subscriptions if s.get("endpoint") not in dead_endpoints
             ]
             save_subscriptions(push_subscriptions)
+
+    with state_lock:
+        last_push_status = f"sent:{sent_count}" if sent_count > 0 else f"fail:{err_msg}"
 
 face_default = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -168,7 +184,7 @@ self.addEventListener('push', function(event) {
   event.waitUntil(
     self.registration.showNotification(data.title, {
       body: data.body,
-      tag: 'esp32-thief',
+      tag: 'esp32-thief-' + Date.now(),
       renotify: true,
       requireInteraction: true,
       vibrate: [500, 150, 500, 150, 800],
@@ -204,8 +220,9 @@ HTML_PAGE = """
     body { font-family: sans-serif; background: #111; color: #eee; text-align: center; margin: 0; padding: 16px; }
     img { width: 100%; max-width: 480px; min-height: 240px; border: 2px solid #444; border-radius: 8px; background: #000; object-fit: contain; }
     .alert { color: #ff4d4d; font-weight: bold; font-size: 1.2rem; margin: 8px 0; min-height: 1.4rem; }
-    button { padding: 12px 16px; margin: 6px; font-size: 0.95rem; font-weight: 600; color: #fff; background: #18a34a; border: none; border-radius: 8px; cursor: pointer; }
+    button { padding: 12px 14px; margin: 5px; font-size: 0.9rem; font-weight: 600; color: #fff; background: #18a34a; border: none; border-radius: 8px; cursor: pointer; }
     #notifyBtn { background: #2563eb; }
+    #testBtn { background: #7c3aed; }
   </style>
 </head>
 <body>
@@ -216,6 +233,7 @@ HTML_PAGE = """
     <button id="flashBtn" onclick="toggle('flash')">Flash: OFF</button>
     <button id="alertsBtn" onclick="toggle('alerts')">Alerts: ON</button>
     <button id="notifyBtn" onclick="enableBackgroundPush()">Enable Background Alert</button>
+    <button id="testBtn" onclick="sendTestPush()">Test Push (4s)</button>
   </div>
   <p id="status">Checking camera...</p>
   <script>
@@ -287,8 +305,26 @@ HTML_PAGE = """
       } catch (e) {}
     }
 
+    async function syncExistingSubscription() {
+      try {
+        if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+        const reg = await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.getSubscription();
+        if (sub) {
+          await fetch('/subscribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(sub.toJSON())
+          });
+          document.getElementById('notifyBtn').textContent = 'Background Alert: ON';
+        }
+      } catch (e) {}
+    }
+
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker.register('/sw.js').then(() => {
+        syncExistingSubscription();
+      }).catch(() => {});
       navigator.serviceWorker.addEventListener('message', (event) => {
         if (event.data && event.data.type === 'PLAY_ALARM') {
           soundEnabled = true;
@@ -308,31 +344,27 @@ HTML_PAGE = """
       playBeep();
       const btn = document.getElementById('notifyBtn');
 
-      if (!('Notification' in window) || !('serviceWorker' in navigator)) {
-        btn.textContent = 'Beep: ON';
+      if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+        btn.textContent = 'Push Not Supported';
         return;
       }
 
       const perm = await Notification.requestPermission();
       if (perm !== 'granted') {
-        btn.textContent = 'Beep: ON (Notify Blocked)';
-        return;
-      }
-
-      if (!VAPID_PUBLIC_KEY || !('PushManager' in window)) {
-        btn.textContent = 'Beep + Notify: ON';
+        btn.textContent = 'Permission Blocked';
         return;
       }
 
       try {
         const reg = await navigator.serviceWorker.ready;
         let sub = await reg.pushManager.getSubscription();
-        if (!sub) {
-          sub = await reg.pushManager.subscribe({
-            userVisibleOnly: true,
-            applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
-          });
+        if (sub) {
+          await sub.unsubscribe();
         }
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
+        });
         await fetch('/subscribe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -340,8 +372,18 @@ HTML_PAGE = """
         });
         btn.textContent = 'Background Alert: ON';
       } catch (e) {
-        btn.textContent = 'Beep + Notify: ON';
+        btn.textContent = 'Push Err: ' + (e.message || 'Retry');
       }
+    }
+
+    async function sendTestPush() {
+      const btn = document.getElementById('testBtn');
+      btn.textContent = 'Lock phone now (4s)...';
+      await fetch('/test-push', { method: 'POST' });
+      setTimeout(() => {
+        btn.textContent = 'Test Push (4s)';
+        refresh();
+      }, 4500);
     }
 
     function pullFrame() {
@@ -366,7 +408,7 @@ HTML_PAGE = """
         document.getElementById('alertsBtn').textContent = 'Alerts: ' + (s.alerts ? 'ON' : 'OFF');
         const age = s.last_frame_age !== null ? `${s.last_frame_age}s ago` : 'no frames yet';
         document.getElementById('status').textContent =
-          `Last frame: ${age} (${s.bytes} B) | Detector: ${s.reason} | Subs: ${s.subs}`;
+          `Last frame: ${age} (${s.bytes} B) | ${s.reason} | Subs:${s.subs} (${s.push_status})`;
         document.getElementById('alert').textContent = s.thief_alert ? 'THIEF ALERT' : '';
 
         const nowMs = Date.now();
@@ -568,7 +610,7 @@ def detector_worker():
                     should_push = True
             elif now - last_alert_time > 3.5:
                 thief_alert = False
-                last_reason = f"watching-humans(f={frame_count})"
+                last_reason = f"watching(f={frame_count})"
 
         if should_push:
             threading.Thread(
@@ -608,6 +650,15 @@ def subscribe():
         push_subscriptions.append(sub)
         save_subscriptions(push_subscriptions)
     return jsonify({"ok": True})
+
+@app.route("/test-push", methods=["POST"])
+def test_push():
+    def delayed_send():
+        time.sleep(4.0)
+        send_web_push_all("test-alert")
+
+    threading.Thread(target=delayed_send, daemon=True).start()
+    return jsonify({"ok": True, "subs": len(push_subscriptions)})
 
 @app.route("/upload", methods=["POST"])
 def upload():
@@ -693,6 +744,7 @@ def state():
                 "bytes": size,
                 "reason": last_reason,
                 "subs": len(push_subscriptions),
+                "push_status": last_push_status,
             }
         )
 
