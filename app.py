@@ -6,51 +6,55 @@ import threading
 import cv2
 import numpy as np
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from flask import Flask, Response, jsonify, render_template_string, request
 
 try:
     from pywebpush import webpush, WebPushException
     HAS_WEBPUSH = True
-except Exception:
+except Exception as import_err:
     HAS_WEBPUSH = False
+    WEBPUSH_IMPORT_ERR = str(import_err)
+else:
+    WEBPUSH_IMPORT_ERR = ""
 
 app = Flask(__name__)
 app.json.compact = True
 
 PUSH_COOLDOWN_SEC = 10.0
 SUBS_FILE = "/tmp/push_subs.json"
-
-# Permanent VAPID private key so Render restarts never break your phone's subscription
-STATIC_VAPID_PEM = b"""-----BEGIN EC PRIVATE KEY-----
-MHcCAQEEIP8v7x2K9mN4pL1qR8tV5wY3zB6cE9fH2jK4mN7pQ9rToAoGCCqGSM49
-AwEHoUQDQgAE3x8kL2mP5rT9vW1yB4dG7jK0nQ3sU6wZ9cF2hL5pS8vX1zC4fI7m
-P0rU3wZ6cF9iL2oR5uX8aD1gJ4mP7sV0yB3eH6kN9qT2wZ5cF8iL1oR4uX7aD0g==
------END EC PRIVATE KEY-----"""
+VAPID_PEM_FILE = "/tmp/vapid_valid.pem"
 
 def init_vapid():
-    try:
-        priv = serialization.load_pem_private_key(STATIC_VAPID_PEM, password=None)
-    except Exception:
-        from cryptography.hazmat.primitives.asymmetric import ec
+    if not HAS_WEBPUSH:
+        return None, ""
+
+    priv = None
+    if os.path.exists(VAPID_PEM_FILE):
+        try:
+            with open(VAPID_PEM_FILE, "rb") as f:
+                priv = serialization.load_pem_private_key(f.read(), password=None)
+        except Exception:
+            priv = None
+
+    if priv is None:
         priv = ec.generate_private_key(ec.SECP256R1())
         pem = priv.private_bytes(
             encoding=serialization.Encoding.PEM,
             format=serialization.PrivateFormat.TraditionalOpenSSL,
             encryption_algorithm=serialization.NoEncryption(),
         )
-    else:
-        pem = STATIC_VAPID_PEM
-
-    pem_path = "/tmp/vapid_static.pem"
-    with open(pem_path, "wb") as f:
-        f.write(pem)
+        tmp_pem = f"{VAPID_PEM_FILE}.tmp.{os.getpid()}"
+        with open(tmp_pem, "wb") as f:
+            f.write(pem)
+        os.replace(tmp_pem, VAPID_PEM_FILE)
 
     pub_bytes = priv.public_key().public_bytes(
         serialization.Encoding.X962,
         serialization.PublicFormat.UncompressedPoint,
     )
     pub_b64 = base64.urlsafe_b64encode(pub_bytes).rstrip(b"=").decode("ascii")
-    return pem_path, pub_b64
+    return VAPID_PEM_FILE, pub_b64
 
 VAPID_PEM_PATH, VAPID_PUBLIC_KEY = init_vapid()
 
@@ -73,7 +77,7 @@ alerts_enabled = True
 thief_alert = False
 last_alert_time = 0.0
 last_push_time = 0.0
-last_push_status = "none"
+last_push_status = "none" if HAS_WEBPUSH else f"err:{WEBPUSH_IMPORT_ERR[:24]}"
 
 def load_subscriptions():
     if not os.path.exists(SUBS_FILE):
@@ -98,17 +102,17 @@ push_subscriptions = load_subscriptions()
 
 def send_web_push_all(reason_text):
     global last_push_status
-    if not HAS_WEBPUSH:
+    if not HAS_WEBPUSH or not VAPID_PEM_PATH:
         with state_lock:
             last_push_status = "no-pywebpush"
-        return
+        return "no-pywebpush"
 
     with state_lock:
         subs = list(push_subscriptions)
     if not subs:
         with state_lock:
             last_push_status = "no-subs"
-        return
+        return "no-subs"
 
     payload = json.dumps({
         "title": "THIEF ALERT",
@@ -144,8 +148,10 @@ def send_web_push_all(reason_text):
             ]
             save_subscriptions(push_subscriptions)
 
+    status = f"sent:{sent_count}" if sent_count > 0 else f"fail:{err_msg}"
     with state_lock:
-        last_push_status = f"sent:{sent_count}" if sent_count > 0 else f"fail:{err_msg}"
+        last_push_status = status
+    return status
 
 face_default = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -305,26 +311,8 @@ HTML_PAGE = """
       } catch (e) {}
     }
 
-    async function syncExistingSubscription() {
-      try {
-        if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
-        const reg = await navigator.serviceWorker.ready;
-        const sub = await reg.pushManager.getSubscription();
-        if (sub) {
-          await fetch('/subscribe', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(sub.toJSON())
-          });
-          document.getElementById('notifyBtn').textContent = 'Background Alert: ON';
-        }
-      } catch (e) {}
-    }
-
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').then(() => {
-        syncExistingSubscription();
-      }).catch(() => {});
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
       navigator.serviceWorker.addEventListener('message', (event) => {
         if (event.data && event.data.type === 'PLAY_ALARM') {
           soundEnabled = true;
@@ -355,31 +343,47 @@ HTML_PAGE = """
         return;
       }
 
+      if (!VAPID_PUBLIC_KEY) {
+        btn.textContent = 'Server VAPID Missing';
+        return;
+      }
+
       try {
+        btn.textContent = 'Subscribing...';
         const reg = await navigator.serviceWorker.ready;
-        let sub = await reg.pushManager.getSubscription();
-        if (sub) {
-          await sub.unsubscribe();
+        const oldSub = await reg.pushManager.getSubscription();
+        if (oldSub) {
+          await oldSub.unsubscribe();
         }
-        sub = await reg.pushManager.subscribe({
+        const sub = await reg.pushManager.subscribe({
           userVisibleOnly: true,
           applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
         });
-        await fetch('/subscribe', {
+        const res = await fetch('/subscribe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(sub.toJSON())
         });
-        btn.textContent = 'Background Alert: ON';
+        const data = await res.json();
+        btn.textContent = data.ok ? 'Background Alert: ON' : 'Subscribe Failed';
+        refresh();
       } catch (e) {
-        btn.textContent = 'Push Err: ' + (e.message || 'Retry');
+        btn.textContent = 'Err: ' + (e.message || 'Retry');
       }
     }
 
     async function sendTestPush() {
       const btn = document.getElementById('testBtn');
       btn.textContent = 'Lock phone now (4s)...';
-      await fetch('/test-push', { method: 'POST' });
+      try {
+        const res = await fetch('/test-push', { method: 'POST' });
+        const data = await res.json();
+        if (data.subs === 0) {
+          btn.textContent = 'Tap Blue Button First!';
+          setTimeout(() => { btn.textContent = 'Test Push (4s)'; }, 2500);
+          return;
+        }
+      } catch (e) {}
       setTimeout(() => {
         btn.textContent = 'Test Push (4s)';
         refresh();
@@ -649,16 +653,21 @@ def subscribe():
         ]
         push_subscriptions.append(sub)
         save_subscriptions(push_subscriptions)
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "subs": len(push_subscriptions)})
 
 @app.route("/test-push", methods=["POST"])
 def test_push():
+    with state_lock:
+        count = len(push_subscriptions)
+    if count == 0:
+        return jsonify({"ok": False, "subs": 0})
+
     def delayed_send():
         time.sleep(4.0)
         send_web_push_all("test-alert")
 
     threading.Thread(target=delayed_send, daemon=True).start()
-    return jsonify({"ok": True, "subs": len(push_subscriptions)})
+    return jsonify({"ok": True, "subs": count})
 
 @app.route("/upload", methods=["POST"])
 def upload():
